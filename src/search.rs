@@ -77,7 +77,7 @@ const SCORE_SUBSTRING: f64 = 50.0;
 
 /// Returns the canonical sidecar path for the given repo root.
 pub fn default_search_db_path(root: &Path) -> PathBuf {
-    root.join(".leio-code").join("search.arrow")
+    crate::indexer::state_dir(root).join("search.arrow")
 }
 
 /// In-memory handle over a decoded Arrow-IPC sidecar.

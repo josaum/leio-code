@@ -1074,7 +1074,7 @@ fn main() -> Result<()> {
                     )
                 })?;
                 if load_fresh_index_summary(&repo, &index_path).is_none() {
-                    let summary_path = leio_code::indexer::default_index_summary_path(&repo);
+                    let summary_path = leio_code::indexer::index_summary_path(&index_path);
                     let _ = leio_code::indexer::save_index_summary(
                         &summary_path,
                         &leio_code::indexer::stamp_index_file(

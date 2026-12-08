@@ -116,11 +116,10 @@ pub fn nav_session_path(repo_root: &Path) -> PathBuf {
         return repo_root.join(path);
     }
     match session_slug() {
-        Some(slug) => repo_root
-            .join(".leio-code")
+        Some(slug) => crate::indexer::state_dir(repo_root)
             .join("sessions")
             .join(format!("nav-{slug}.json")),
-        None => repo_root.join(".leio-code").join("nav-session.json"),
+        None => crate::indexer::state_dir(repo_root).join("nav-session.json"),
     }
 }
 
@@ -237,7 +236,10 @@ impl Drop for SidecarLock {
     }
 }
 
-/// Acquire `.leio-code/{name}.lock`, waiting for a sibling agent if needed.
+/// Acquire `{state_dir}/{name}.lock`, waiting for a sibling agent if needed.
+///
+/// The state directory is [`crate::indexer::state_dir`]: `.leio-code` under
+/// the repository unless `LEIO_INDEX_PATH` moves it.
 ///
 /// Re-entrant in-process: nested acquires increment a counter and do not
 /// unlock until the last guard drops.
@@ -247,11 +249,24 @@ impl Drop for SidecarLock {
 /// Returns an error when the lock directory cannot be created or the wait
 /// budget is exhausted while another live process still holds the lock.
 pub fn acquire_lock(repo_root: &Path, name: &str) -> Result<SidecarLock> {
+    acquire_lock_in(&crate::indexer::state_dir(repo_root), name)
+}
+
+/// Acquire `{dir}/{name}.lock`, waiting for a sibling agent if needed.
+///
+/// Same semantics as [`acquire_lock`], for a lock that belongs beside a file
+/// kept outside the repository (an index placed by `LEIO_INDEX_PATH`).
+///
+/// # Errors
+///
+/// Returns an error when `dir` cannot be created or the wait budget is
+/// exhausted while another live process still holds the lock.
+pub fn acquire_lock_in(dir: &Path, name: &str) -> Result<SidecarLock> {
     let safe = sanitize_session_slug(name);
     if safe.is_empty() {
         bail!("lock name is empty");
     }
-    let dir = repo_root.join(".leio-code");
+    let dir = dir.to_path_buf();
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let path = dir.join(format!("{safe}.lock"));
 

@@ -287,7 +287,7 @@ struct CargoLibToml {
 }
 
 pub fn default_code_graph_output_dir(root: &Path) -> PathBuf {
-    root.join(".leio-code")
+    crate::indexer::state_dir(root)
         .join("exports")
         .join("code-graph-v1")
 }

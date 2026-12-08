@@ -93,12 +93,66 @@ static REDIS_LITERAL_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
 static DECLARED_VAR_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"^([A-Z][A-Z0-9_]+)\s*=\s*(.*)$"#).expect("valid regex"));
 
+/// Environment variable that places the index outside the repository.
+///
+/// A read-only checkout (a container image, a mounted source tree) cannot hold
+/// `.leio-code/index.json`. Pointing this at a writable file moves the index,
+/// its summary sidecar and its rebuild lock there. A relative value resolves
+/// against the repository root. The `--index-path` flag takes precedence.
+pub const INDEX_PATH_ENV: &str = "LEIO_INDEX_PATH";
+
+/// Returns where the index lives for `root`.
+///
+/// Uses [`INDEX_PATH_ENV`] when it is set and non-empty, otherwise
+/// `<root>/.leio-code/index.json`.
 pub fn default_index_path(root: &Path) -> PathBuf {
-    root.join(".leio-code").join("index.json")
+    resolve_index_path(root, std::env::var_os(INDEX_PATH_ENV).as_deref())
 }
 
+/// Resolves the index location from an optional [`INDEX_PATH_ENV`] value.
+///
+/// An empty or absent value selects `<root>/.leio-code/index.json`; a relative
+/// value resolves against `root`; an absolute value is used as given.
+fn resolve_index_path(root: &Path, configured: Option<&std::ffi::OsStr>) -> PathBuf {
+    match configured {
+        Some(value) if !value.is_empty() => root.join(value),
+        _ => root.join(".leio-code").join("index.json"),
+    }
+}
+
+/// Returns the directory that holds LEIO Code's generated state for `root`.
+///
+/// This is the directory of [`default_index_path`]: `<root>/.leio-code`
+/// normally, or the directory named by [`INDEX_PATH_ENV`]. Generated files
+/// (exports, the search sidecar, nav sessions, locks) live here so that a
+/// read-only checkout stays untouched. Repository-owned inputs such as
+/// `config.toml` stay under `<root>/.leio-code`.
+pub fn state_dir(root: &Path) -> PathBuf {
+    let index_path = default_index_path(root);
+    index_path
+        .parent()
+        .map_or_else(|| root.join(".leio-code"), Path::to_path_buf)
+}
+
+/// Returns the summary sidecar path that belongs to `index_path`.
+///
+/// The summary always sits beside its index, so an index moved out of the
+/// repository takes its summary with it.
+pub fn index_summary_path(index_path: &Path) -> PathBuf {
+    index_path.with_file_name("index-summary.json")
+}
+
+/// Returns the summary sidecar path for the default index of `root`.
 pub fn default_index_summary_path(root: &Path) -> PathBuf {
-    root.join(".leio-code").join("index-summary.json")
+    index_summary_path(&default_index_path(root))
+}
+
+/// Takes the rebuild lock that guards `index_path`.
+///
+/// The lock sits beside the index, so it is writable whenever the index is.
+fn acquire_index_lock(index_path: &Path) -> Result<crate::sidecar::SidecarLock> {
+    let dir = index_path.parent().unwrap_or_else(|| Path::new("."));
+    crate::sidecar::acquire_lock_in(dir, "index")
 }
 
 pub fn build_index_summary(index: &RepoIndex) -> IndexSummary {
@@ -128,8 +182,8 @@ pub fn stamp_index_file(mut summary: IndexSummary, index_path: &Path) -> IndexSu
 }
 
 /// Load the sidecar summary when it is at least as fresh as `index.json`.
-pub fn load_fresh_index_summary(root: &Path, index_path: &Path) -> Option<IndexSummary> {
-    let summary_path = default_index_summary_path(root);
+pub fn load_fresh_index_summary(_root: &Path, index_path: &Path) -> Option<IndexSummary> {
+    let summary_path = index_summary_path(index_path);
     let summary = load_index_summary(&summary_path).ok()?;
     if summary.version != INDEX_VERSION {
         return None;
@@ -206,7 +260,7 @@ pub fn load_or_build_index(root: &Path, index_path: &Path) -> Result<RepoIndex> 
     if let Some(index) = load_fresh_index(root, index_path) {
         return Ok(index);
     }
-    let _lock = crate::sidecar::acquire_lock(root, "index")?;
+    let _lock = acquire_index_lock(index_path)?;
     if let Some(index) = load_fresh_index(root, index_path) {
         return Ok(index);
     }
@@ -294,7 +348,7 @@ fn index_ttl_secs() -> u64 {
 
 /// When `quiet` is true, skips stderr progress lines (used by `watch --quiet`).
 pub fn build_or_update_index(root: &Path, index_path: &Path, quiet: bool) -> Result<RepoIndex> {
-    let _lock = crate::sidecar::acquire_lock(root, "index")?;
+    let _lock = acquire_index_lock(index_path)?;
     let requested_root = root.display().to_string();
     if std::env::var("LEIO_REUSE_INDEX")
         .ok()
@@ -545,7 +599,7 @@ fn save_index_with_truncation(index_path: &Path, index: &RepoIndex, truncated: b
     };
     crate::sidecar::write_atomic(index_path, &raw)
         .with_context(|| format!("failed to write {}", index_path.display()))?;
-    let summary_path = default_index_summary_path(Path::new(&index.root));
+    let summary_path = index_summary_path(index_path);
     let mut summary = stamp_index_file(build_index_summary(index), index_path);
     summary.truncated = truncated;
     save_index_summary(&summary_path, &summary)?;
@@ -2994,5 +3048,63 @@ ex:Claim a owl:Class .
         assert!(load_fresh_index_summary(&root, &index_path).is_none());
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn index_path_resolution_honors_configured_value() {
+        let root = Path::new("/repo");
+        assert_eq!(
+            resolve_index_path(root, None),
+            PathBuf::from("/repo/.leio-code/index.json")
+        );
+        assert_eq!(
+            resolve_index_path(root, Some(std::ffi::OsStr::new(""))),
+            PathBuf::from("/repo/.leio-code/index.json")
+        );
+        assert_eq!(
+            resolve_index_path(root, Some(std::ffi::OsStr::new("/state/leio/index.json"))),
+            PathBuf::from("/state/leio/index.json")
+        );
+        assert_eq!(
+            resolve_index_path(root, Some(std::ffi::OsStr::new("cache/index.json"))),
+            PathBuf::from("/repo/cache/index.json")
+        );
+        assert_eq!(
+            index_summary_path(Path::new("/state/leio/index.json")),
+            PathBuf::from("/state/leio/index-summary.json")
+        );
+    }
+
+    /// An index placed outside a read-only repository builds, reloads and
+    /// writes nothing into the repository: not the index, not its summary,
+    /// not its rebuild lock.
+    #[cfg(unix)]
+    #[test]
+    fn index_outside_read_only_repository_writes_nothing_into_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = tempfile::tempdir().expect("temporary repository");
+        let state = tempfile::tempdir().expect("temporary state directory");
+        fs::write(repo.path().join("app.py"), "def handler():\n    return 1\n")
+            .expect("write indexed source");
+        let read_only = fs::Permissions::from_mode(0o555);
+        fs::set_permissions(repo.path(), read_only).expect("make repository read-only");
+
+        let index_path = state.path().join("leio").join("index.json");
+        let built = build_or_update_index(repo.path(), &index_path, true);
+        let reloaded = load_or_build_index(repo.path(), &index_path);
+        let summary = load_fresh_index_summary(repo.path(), &index_path);
+        let leaked = repo.path().join(".leio-code").exists();
+        let lock_left = state.path().join("leio").join("index.lock").exists();
+
+        fs::set_permissions(repo.path(), fs::Permissions::from_mode(0o755))
+            .expect("restore repository permissions");
+        let built = built.expect("build index outside the repository");
+        assert_eq!(built.files.len(), 1);
+        assert_eq!(reloaded.expect("reload index").files.len(), 1);
+        assert!(summary.is_some(), "summary sits beside the moved index");
+        assert!(index_summary_path(&index_path).is_file());
+        assert!(!leaked, "nothing may be written under the repository");
+        assert!(!lock_left, "the rebuild lock is released after the build");
     }
 }

@@ -2,6 +2,12 @@
 
 All notable changes to LEIO Code. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow the crate version in `Cargo.toml`.
 
+## [Unreleased]
+
+### Fixed
+
+- A read-only checkout can be indexed and queried. `LEIO_INDEX_PATH` moves the index, its summary, its rebuild lock, nav sessions, the search sidecar and exports to a writable directory, and `--index-path` now keeps the index's summary and lock beside it instead of under the repository. Before, every query on a read-only root failed creating `.leio-code/index.lock`.
+
 ## [2.7.2] — 2026-11-27
 
 ### Fixed
