@@ -2,7 +2,7 @@
 
 All notable changes to LEIO Code. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow the crate version in `Cargo.toml`.
 
-## [Unreleased]
+## [2.7.3] — 2026-12-08
 
 ### Fixed
 
