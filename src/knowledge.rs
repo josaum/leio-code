@@ -254,10 +254,9 @@ pub struct Article<'a> {
     pub line: u32,
 }
 
-/// Default export directory under the repo's `.leio-code` tree.
+/// Default export directory under LEIO Code's state directory.
 pub fn default_knowledge_dir(repo_root: &Path) -> PathBuf {
-    repo_root
-        .join(".leio-code")
+    crate::indexer::state_dir(repo_root)
         .join("exports")
         .join("knowledge-v1")
 }

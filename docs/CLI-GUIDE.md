@@ -211,6 +211,15 @@ In a monorepo, pin `--repo` to the package you are editing. `status` lists
 Cargo/pnpm/npm `workspace_members`. `LEIO_MAX_INDEX_FILES` (default 80000)
 caps a whole-tree walk.
 
+`LEIO_INDEX_PATH` moves the index out of the repository, for a read-only
+checkout such as a container image. Point it at a writable file (for example
+`/var/lib/app/leio-code/index.json`); a relative value resolves against the
+repository root. The index summary, rebuild and session locks, nav sessions,
+the search sidecar and exports then live in that file's directory, and nothing
+is written under the repository except the event journal, which
+`LEIO_EVENTS_DIR` or `LEIO_DISABLE_EVENTS=1` also moves or stops. The
+`--index-path` flag places only the index, its summary and its rebuild lock.
+
 `LEIO_INDEX_TTL_SECS` (default 300) is the freshness window before a lookup
 reindexes; set `0` to always rebuild. On-demand concept-lattice induction is
 bounded by `LEIO_LATTICE_MAX_ON_DEMAND_OBJECTS` (default 5000) and

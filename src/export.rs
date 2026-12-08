@@ -146,7 +146,7 @@ impl ContextBuilder {
 }
 
 pub fn default_formal_context_output_dir(root: &Path) -> PathBuf {
-    root.join(".leio-code")
+    crate::indexer::state_dir(root)
         .join("exports")
         .join("formal-context-v1")
 }
@@ -342,7 +342,7 @@ pub fn export_formal_context(
 }
 
 pub fn default_hypergraph_output_dir(root: &Path) -> PathBuf {
-    root.join(".leio-code")
+    crate::indexer::state_dir(root)
         .join("exports")
         .join("hypergraph-from-formal-context-v1")
 }
@@ -492,7 +492,7 @@ pub fn export_hypergraph(
 }
 
 pub fn default_arrow_nodes_output_dir(root: &Path) -> PathBuf {
-    root.join(".leio-code")
+    crate::indexer::state_dir(root)
         .join("exports")
         .join("arrow-nodes-v1")
 }
