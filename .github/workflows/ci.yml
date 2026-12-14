@@ -90,7 +90,11 @@ jobs:
         run: python3 -B .agents/scripts/validate_swe_os.py --strict
       - name: Test agent routing and instruction distribution
         run: python3 -m unittest tests/test_agent_routing_home.py tests/test_instruction_distribution.py -v
-      - name: Test Apps SDK
-        run: npm ci --ignore-scripts --prefix apps-sdk && npm test --prefix apps-sdk
+      - name: Install JS dependencies
+        run: |
+          npm ci --ignore-scripts --prefix mcp
+          npm ci --ignore-scripts --prefix apps-sdk
       - name: Test stdio MCP wrapper
-        run: npm ci --ignore-scripts --prefix mcp && env -u CARGO_HOME npm test --prefix mcp
+        run: env -u CARGO_HOME npm test --prefix mcp
+      - name: Test Apps SDK
+        run: npm test --prefix apps-sdk
