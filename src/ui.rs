@@ -183,9 +183,12 @@ impl ObservatoryStore {
             loading_state: "initializing".to_string(),
             ..Default::default()
         };
-        init_data.graph_manifest = read_json_or_empty(&exports_dir.join("code-graph-v1/manifest.json"));
-        init_data.fca_manifest = read_json_or_empty(&exports_dir.join("formal-context-v1/manifest.json"));
-        init_data.arrow_manifest = read_json_or_empty(&exports_dir.join("arrow-nodes-v1/manifest.json"));
+        init_data.graph_manifest =
+            read_json_or_empty(&exports_dir.join("code-graph-v1/manifest.json"));
+        init_data.fca_manifest =
+            read_json_or_empty(&exports_dir.join("formal-context-v1/manifest.json"));
+        init_data.arrow_manifest =
+            read_json_or_empty(&exports_dir.join("arrow-nodes-v1/manifest.json"));
         init_data.formal_meta = read_json_or_empty(&exports_dir.join("knowledge-v1/formal.json"));
         init_data.index_summary = read_json_or_empty(&leio_dir.join("index-summary.json"));
 
@@ -226,9 +229,12 @@ impl ObservatoryStore {
             loading_state: "initializing".to_string(),
             ..Default::default()
         };
-        init_data.graph_manifest = read_json_or_empty(&exports_dir.join("code-graph-v1/manifest.json"));
-        init_data.fca_manifest = read_json_or_empty(&exports_dir.join("formal-context-v1/manifest.json"));
-        init_data.arrow_manifest = read_json_or_empty(&exports_dir.join("arrow-nodes-v1/manifest.json"));
+        init_data.graph_manifest =
+            read_json_or_empty(&exports_dir.join("code-graph-v1/manifest.json"));
+        init_data.fca_manifest =
+            read_json_or_empty(&exports_dir.join("formal-context-v1/manifest.json"));
+        init_data.arrow_manifest =
+            read_json_or_empty(&exports_dir.join("arrow-nodes-v1/manifest.json"));
         init_data.formal_meta = read_json_or_empty(&exports_dir.join("knowledge-v1/formal.json"));
         init_data.index_summary = read_json_or_empty(&leio_dir.join("index-summary.json"));
 
@@ -252,29 +258,32 @@ impl ObservatoryStore {
     fn start_fs_watcher(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         let root = self.repo_root.clone();
-        let watcher = notify::recommended_watcher(move |res: std::result::Result<Event, notify::Error>| {
-            let Ok(ev) = res else { return };
-            let Some(st) = weak.upgrade() else { return };
-            for p in &ev.paths {
-                let Ok(rel) = p.strip_prefix(&root) else { continue };
-                let s = rel.to_string_lossy().replace('\\', "/");
-                if s.is_empty()
-                    || s.starts_with(".git/")
-                    || s.starts_with(".leio-code/")
-                    || s.starts_with("target/")
-                    || s.starts_with("node_modules/")
-                    || s.contains("__pycache__")
-                    || s.ends_with(".DS_Store")
-                {
-                    continue;
+        let watcher =
+            notify::recommended_watcher(move |res: std::result::Result<Event, notify::Error>| {
+                let Ok(ev) = res else { return };
+                let Some(st) = weak.upgrade() else { return };
+                for p in &ev.paths {
+                    let Ok(rel) = p.strip_prefix(&root) else {
+                        continue;
+                    };
+                    let s = rel.to_string_lossy().replace('\\', "/");
+                    if s.is_empty()
+                        || s.starts_with(".git/")
+                        || s.starts_with(".leio-code/")
+                        || s.starts_with("target/")
+                        || s.starts_with("node_modules/")
+                        || s.contains("__pycache__")
+                        || s.ends_with(".DS_Store")
+                    {
+                        continue;
+                    }
+                    if let Ok(mut lp) = st.last_fs_path.lock() {
+                        *lp = s;
+                    }
+                    st.fs_change_seq.fetch_add(1, Ordering::Relaxed);
+                    break;
                 }
-                if let Ok(mut lp) = st.last_fs_path.lock() {
-                    *lp = s;
-                }
-                st.fs_change_seq.fetch_add(1, Ordering::Relaxed);
-                break;
-            }
-        });
+            });
         if let Ok(mut w) = watcher
             && w.watch(&self.repo_root, RecursiveMode::Recursive).is_ok()
             && let Ok(mut slot) = self._watcher.lock()
@@ -307,9 +316,12 @@ impl ObservatoryStore {
             d.loading_state = "loading code-graph & FCA lattice".to_string();
         }
 
-        let graph_manifest = read_json_or_empty(&self.exports_dir.join("code-graph-v1/manifest.json"));
-        let fca_manifest = read_json_or_empty(&self.exports_dir.join("formal-context-v1/manifest.json"));
-        let arrow_manifest = read_json_or_empty(&self.exports_dir.join("arrow-nodes-v1/manifest.json"));
+        let graph_manifest =
+            read_json_or_empty(&self.exports_dir.join("code-graph-v1/manifest.json"));
+        let fca_manifest =
+            read_json_or_empty(&self.exports_dir.join("formal-context-v1/manifest.json"));
+        let arrow_manifest =
+            read_json_or_empty(&self.exports_dir.join("arrow-nodes-v1/manifest.json"));
         let formal_meta = read_json_or_empty(&self.exports_dir.join("knowledge-v1/formal.json"));
         let index_summary = read_json_or_empty(&self.leio_dir.join("index-summary.json"));
         let qc = read_json_or_empty(&self.exports_dir.join("code-graph-v1/query-cache.json"));
@@ -708,9 +720,15 @@ impl ObservatoryStore {
     fn search_symbols(&self, qs: &HashMap<String, String>) -> Value {
         self.wait_ready();
         let d = self.data.read().unwrap_or_else(|e| e.into_inner());
-        let q = qs.get("q").map(|s| s.trim().to_lowercase()).unwrap_or_default();
+        let q = qs
+            .get("q")
+            .map(|s| s.trim().to_lowercase())
+            .unwrap_or_default();
         let module = qs.get("module").map(|s| s.trim()).unwrap_or("");
-        let language = qs.get("language").map(|s| s.trim().to_lowercase()).unwrap_or_default();
+        let language = qs
+            .get("language")
+            .map(|s| s.trim().to_lowercase())
+            .unwrap_or_default();
         let sort_key = qs.get("sort").map(|s| s.trim()).unwrap_or("fan_in");
         let limit = qs
             .get("limit")
@@ -761,7 +779,11 @@ impl ObservatoryStore {
         }
 
         let total = matched.len();
-        let items: Vec<Value> = matched.into_iter().take(limit).map(SymbolRow::to_json).collect();
+        let items: Vec<Value> = matched
+            .into_iter()
+            .take(limit)
+            .map(SymbolRow::to_json)
+            .collect();
         json!({ "total": total, "items": items })
     }
 
@@ -778,21 +800,18 @@ impl ObservatoryStore {
                     .find(|r| r.qual_name == raw_id || r.name == raw_id)
             })?;
 
-        let callers_raw = d
-            .qc
-            .get("callers_by_symbol")
-            .and_then(|m| m.get(&row.id))
-            .and_then(Value::as_array);
-        let callees_raw = d
-            .qc
-            .get("callees_by_symbol")
-            .and_then(|m| m.get(&row.id))
-            .and_then(Value::as_array);
-        let callsites_raw = d
-            .qc
-            .get("callsites_by_symbol")
-            .and_then(|m| m.get(&row.id))
-            .and_then(Value::as_array);
+        let callers_raw =
+            d.qc.get("callers_by_symbol")
+                .and_then(|m| m.get(&row.id))
+                .and_then(Value::as_array);
+        let callees_raw =
+            d.qc.get("callees_by_symbol")
+                .and_then(|m| m.get(&row.id))
+                .and_then(Value::as_array);
+        let callsites_raw =
+            d.qc.get("callsites_by_symbol")
+                .and_then(|m| m.get(&row.id))
+                .and_then(Value::as_array);
 
         let hydrate = |v: &Value| -> Value {
             if let Some(s) = v.as_str() {
@@ -830,11 +849,27 @@ impl ObservatoryStore {
 
         let total_callers = callers_raw.map_or(0, Vec::len);
         let total_callees = callees_raw.map_or(0, Vec::len);
-        let callers: Vec<Value> = callers_raw.into_iter().flatten().take(60).map(hydrate).collect();
-        let callees: Vec<Value> = callees_raw.into_iter().flatten().take(60).map(hydrate).collect();
-        let callsites: Vec<Value> = callsites_raw.into_iter().flatten().take(40).cloned().collect();
+        let callers: Vec<Value> = callers_raw
+            .into_iter()
+            .flatten()
+            .take(60)
+            .map(hydrate)
+            .collect();
+        let callees: Vec<Value> = callees_raw
+            .into_iter()
+            .flatten()
+            .take(60)
+            .map(hydrate)
+            .collect();
+        let callsites: Vec<Value> = callsites_raw
+            .into_iter()
+            .flatten()
+            .take(40)
+            .cloned()
+            .collect();
 
-        let source = read_source_window(&self.repo_root, &row.path, row.line.max(1) as usize, 6, 24);
+        let source =
+            read_source_window(&self.repo_root, &row.path, row.line.max(1) as usize, 6, 24);
         let fca_concept = row.fca_concept_id.as_ref().and_then(|cid| {
             d.concepts_by_id.get(cid).map(|c| {
                 json!({
@@ -863,7 +898,10 @@ impl ObservatoryStore {
     fn search_fca_concepts(&self, qs: &HashMap<String, String>) -> Value {
         self.wait_ready();
         let d = self.data.read().unwrap_or_else(|e| e.into_inner());
-        let q = qs.get("q").map(|s| s.trim().to_lowercase()).unwrap_or_default();
+        let q = qs
+            .get("q")
+            .map(|s| s.trim().to_lowercase())
+            .unwrap_or_default();
         let family = qs.get("family").map(|s| s.trim()).unwrap_or("");
         let limit = qs
             .get("limit")
@@ -880,7 +918,9 @@ impl ObservatoryStore {
 
         let mut rows: Vec<(usize, u64, String, Value)> = Vec::new();
         for c in concepts {
-            let Some(cid) = c.get("id").and_then(Value::as_str) else { continue };
+            let Some(cid) = c.get("id").and_then(Value::as_str) else {
+                continue;
+            };
             let fam = c.get("family").and_then(Value::as_str).unwrap_or("");
             if !family.is_empty() && fam != family {
                 continue;
@@ -901,9 +941,18 @@ impl ObservatoryStore {
                 }
             }
             let extent = c.get("extent_size").and_then(Value::as_u64).unwrap_or(0);
-            let intent_count = c.get("intent").and_then(Value::as_array).map_or(0, Vec::len);
-            let parent_count = c.get("parents").and_then(Value::as_array).map_or(0, Vec::len);
-            let child_count = c.get("children").and_then(Value::as_array).map_or(0, Vec::len);
+            let intent_count = c
+                .get("intent")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let parent_count = c
+                .get("parents")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let child_count = c
+                .get("children")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
             let member_count = d.members_by_concept.get(cid).map_or(0, Vec::len);
             let peer_count = d.peers_by_concept.get(cid).map_or(0, Vec::len);
             rows.push((
@@ -924,7 +973,11 @@ impl ObservatoryStore {
             ));
         }
 
-        rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+        rows.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
         let total = rows.len();
         let items: Vec<Value> = rows.into_iter().take(limit).map(|r| r.3).collect();
         json!({ "total": total, "items": items })
@@ -1029,7 +1082,10 @@ impl ObservatoryStore {
                 .symbol_rows
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| r.qual_name.to_lowercase().contains(&low) || r.name.to_lowercase().contains(&low))
+                .filter(|(_, r)| {
+                    r.qual_name.to_lowercase().contains(&low)
+                        || r.name.to_lowercase().contains(&low)
+                })
                 .map(|(i, _)| i)
                 .collect();
             partial.sort_by_key(|&i| {
@@ -1163,7 +1219,10 @@ impl ObservatoryStore {
             if let Some(imps) = d.importers_by_path.get(mpath) {
                 for imp in imps {
                     if !modified_set.contains(imp) {
-                        hop1_map.entry(imp.clone()).or_default().insert(mpath.clone());
+                        hop1_map
+                            .entry(imp.clone())
+                            .or_default()
+                            .insert(mpath.clone());
                     }
                 }
             }
@@ -1183,18 +1242,24 @@ impl ObservatoryStore {
         let mut coedit_scores: HashMap<String, (u64, BTreeSet<String>)> = HashMap::new();
         if let Some(co_edits) = playbook.get("co_edits").and_then(Value::as_object) {
             for (fa, inner) in co_edits {
-                let Some(inner_map) = inner.as_object() else { continue };
+                let Some(inner_map) = inner.as_object() else {
+                    continue;
+                };
                 for (fb, cnt_val) in inner_map {
                     let cnt = cnt_val.as_u64().unwrap_or(0);
                     if cnt == 0 {
                         continue;
                     }
                     if modified_set.contains(fa) && !modified_set.contains(fb) {
-                        let entry = coedit_scores.entry(fb.clone()).or_insert_with(|| (0, BTreeSet::new()));
+                        let entry = coedit_scores
+                            .entry(fb.clone())
+                            .or_insert_with(|| (0, BTreeSet::new()));
                         entry.0 += cnt;
                         entry.1.insert(fa.clone());
                     } else if modified_set.contains(fb) && !modified_set.contains(fa) {
-                        let entry = coedit_scores.entry(fa.clone()).or_insert_with(|| (0, BTreeSet::new()));
+                        let entry = coedit_scores
+                            .entry(fa.clone())
+                            .or_insert_with(|| (0, BTreeSet::new()));
                         entry.0 += cnt;
                         entry.1.insert(fb.clone());
                     }
@@ -1209,7 +1274,11 @@ impl ObservatoryStore {
 
         let is_test_path = |p: &str| {
             let l = p.to_lowercase();
-            l.contains("/tests/") || l.starts_with("tests/") || l.contains("test_") || l.ends_with("_test.rs") || l.ends_with(".test.js")
+            l.contains("/tests/")
+                || l.starts_with("tests/")
+                || l.contains("test_")
+                || l.ends_with("_test.rs")
+                || l.ends_with(".test.js")
         };
         let mut affected_tests: BTreeSet<String> = BTreeSet::new();
         for (_, p) in &modified_files {
@@ -1303,7 +1372,10 @@ impl ObservatoryStore {
         if !missing_coedits.is_empty() {
             context_lines.push("## Missing Historical Co-Edit Partners".to_string());
             for (score, p, triggers) in missing_coedits.iter().take(10) {
-                context_lines.push(format!("- {p} (co-edited {score}x with {})", triggers.join(", ")));
+                context_lines.push(format!(
+                    "- {p} (co-edited {score}x with {})",
+                    triggers.join(", ")
+                ));
             }
         }
         if !tests_vec.is_empty() {
@@ -1453,7 +1525,7 @@ impl ObservatoryStore {
                 "category": "diff_blast_radius",
                 "title": format!("High-impact dirty-tree blast radius ({hop1_count} hop-1, {hop2_count} hop-2 importers)"),
                 "evidence": format!("{mod_count} uncommitted file(s) affect {} downstream files (e.g., {first_mod}).", hop1_count + hop2_count),
-                "agent_instruction": format!("HIGH RISK EDIT: Call `leio_diff_impact` and inspect callers of modified symbols via `leio_inspect_symbol` before editing further; run all affected tests before commit."),
+                "agent_instruction": "HIGH RISK EDIT: Call `leio_diff_impact` and inspect callers of modified symbols via `leio_inspect_symbol` before editing further; run all affected tests before commit.",
                 "user_action": "Review the Diff Radar blast radius carefully before merging or committing.",
                 "recommended_tool": { "name": "leio_diff_impact", "args": { "focusTab": true } },
                 "target": if first_mod.is_empty() { json!({ "tab": "diff" }) } else { json!({ "path": first_mod, "line": 1 }) },
@@ -1505,9 +1577,15 @@ impl ObservatoryStore {
         if let Some(audit) = &d.audit_cache {
             if let Some(doctors) = audit.get("doctors").and_then(Value::as_array) {
                 for doc in doctors {
-                    let w = doc.get("warning_count").and_then(Value::as_u64).unwrap_or(0);
+                    let w = doc
+                        .get("warning_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
                     if w > 0 {
-                        let name = doc.get("doctor").and_then(Value::as_str).unwrap_or("doctor");
+                        let name = doc
+                            .get("doctor")
+                            .and_then(Value::as_str)
+                            .unwrap_or("doctor");
                         let summary = doc.get("summary").and_then(Value::as_str).unwrap_or("");
                         warnings.push(json!({
                             "id": format!("warn-doctor-{name}"),
@@ -1561,11 +1639,18 @@ impl ObservatoryStore {
         }
 
         // 6. FCA Tangled Files & Undocumented High Fan-In Hotspots -> WARNING
-        if let Some(tangled) = d.fca_insights.get("tangled_files").and_then(Value::as_array) {
+        if let Some(tangled) = d
+            .fca_insights
+            .get("tangled_files")
+            .and_then(Value::as_array)
+        {
             for (idx, tf) in tangled.iter().take(2).enumerate() {
                 let path = tf.get("path").and_then(Value::as_str).unwrap_or("");
                 let score = tf.get("tangle_score").and_then(Value::as_u64).unwrap_or(0);
-                let intents = tf.get("intent_breadth").and_then(Value::as_u64).unwrap_or(0);
+                let intents = tf
+                    .get("intent_breadth")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
                 let fan_out = tf.get("total_fan_out").and_then(Value::as_u64).unwrap_or(0);
                 let cid = tf.get("concept_id").and_then(Value::as_str).unwrap_or("");
                 if path.is_empty() || score == 0 {
@@ -1631,7 +1716,10 @@ impl ObservatoryStore {
             }));
         }
 
-        if let Some(twins) = d.fca_insights.get("structural_twins").and_then(Value::as_array)
+        if let Some(twins) = d
+            .fca_insights
+            .get("structural_twins")
+            .and_then(Value::as_array)
             && let Some(tw) = twins.first()
         {
             let mods: Vec<&str> = tw
@@ -1677,32 +1765,35 @@ impl ObservatoryStore {
             "CLEAR"
         };
 
-        let top_pin = red_alerts
-            .first()
-            .or_else(|| warnings.first())
-            .map(|item| {
-                let mut pin = Map::new();
-                pin.insert(
-                    "severity".to_string(),
-                    json!(if item["severity"] == "red_alert" { "critical" } else { "warn" }),
-                );
-                pin.insert(
-                    "note".to_string(),
-                    json!(format!(
-                        "{} — {}",
-                        item.get("title").and_then(Value::as_str).unwrap_or(""),
-                        item.get("agent_instruction").and_then(Value::as_str).unwrap_or("")
-                    )),
-                );
-                if let Some(tgt) = item.get("target").and_then(Value::as_object) {
-                    for k in ["symbol", "conceptId", "path", "line"] {
-                        if let Some(val) = tgt.get(k) {
-                            pin.insert(k.to_string(), val.clone());
-                        }
+        let top_pin = red_alerts.first().or_else(|| warnings.first()).map(|item| {
+            let mut pin = Map::new();
+            pin.insert(
+                "severity".to_string(),
+                json!(if item["severity"] == "red_alert" {
+                    "critical"
+                } else {
+                    "warn"
+                }),
+            );
+            pin.insert(
+                "note".to_string(),
+                json!(format!(
+                    "{} — {}",
+                    item.get("title").and_then(Value::as_str).unwrap_or(""),
+                    item.get("agent_instruction")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                )),
+            );
+            if let Some(tgt) = item.get("target").and_then(Value::as_object) {
+                for k in ["symbol", "conceptId", "path", "line"] {
+                    if let Some(val) = tgt.get(k) {
+                        pin.insert(k.to_string(), val.clone());
                     }
                 }
-                Value::Object(pin)
-            });
+            }
+            Value::Object(pin)
+        });
 
         let mut md: Vec<String> = vec![format!(
             "# LEIO Signal Triage Directives · `{repo_name}` ({status}: {} Red Alert(s), {} Warning(s), {} Instruction(s))",
@@ -1814,7 +1905,11 @@ impl ObservatoryStore {
         let triage = self.compute_signal_triage();
 
         // Locate matching signal item by signal_id or inline fields
-        let signal_id = req.get("signal_id").and_then(Value::as_str).unwrap_or("").trim();
+        let signal_id = req
+            .get("signal_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         let found_signal: Option<Value> = if !signal_id.is_empty() {
             ["red_alerts", "warnings", "instructions"]
                 .iter()
@@ -1830,35 +1925,61 @@ impl ObservatoryStore {
             .get("category")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .or_else(|| found_signal.as_ref().and_then(|s| s.get("category").and_then(Value::as_str)))
-            .unwrap_or(if req.get("symbol").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
-                "symbol"
-            } else {
-                "triage_all"
-            });
+            .or_else(|| {
+                found_signal
+                    .as_ref()
+                    .and_then(|s| s.get("category").and_then(Value::as_str))
+            })
+            .unwrap_or(
+                if req
+                    .get("symbol")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    "symbol"
+                } else {
+                    "triage_all"
+                },
+            );
         let severity = req
             .get("severity")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .or_else(|| found_signal.as_ref().and_then(|s| s.get("severity").and_then(Value::as_str)))
+            .or_else(|| {
+                found_signal
+                    .as_ref()
+                    .and_then(|s| s.get("severity").and_then(Value::as_str))
+            })
             .unwrap_or("info");
         let title = req
             .get("title")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .or_else(|| found_signal.as_ref().and_then(|s| s.get("title").and_then(Value::as_str)))
+            .or_else(|| {
+                found_signal
+                    .as_ref()
+                    .and_then(|s| s.get("title").and_then(Value::as_str))
+            })
             .unwrap_or("Prioritized Repository Issues");
         let evidence = req
             .get("evidence")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .or_else(|| found_signal.as_ref().and_then(|s| s.get("evidence").and_then(Value::as_str)))
+            .or_else(|| {
+                found_signal
+                    .as_ref()
+                    .and_then(|s| s.get("evidence").and_then(Value::as_str))
+            })
             .unwrap_or("");
         let directive = req
             .get("directive")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .or_else(|| found_signal.as_ref().and_then(|s| s.get("agent_instruction").and_then(Value::as_str)))
+            .or_else(|| {
+                found_signal
+                    .as_ref()
+                    .and_then(|s| s.get("agent_instruction").and_then(Value::as_str))
+            })
             .unwrap_or("");
         let target = req
             .get("target")
@@ -1876,11 +1997,16 @@ impl ObservatoryStore {
                 context_blocks.push(format!(
                     "Boundary Rules Snapshot: {} rule(s), {} violation(s).",
                     b.get("rule_count").and_then(Value::as_u64).unwrap_or(0),
-                    b.get("violation_count").and_then(Value::as_u64).unwrap_or(0)
+                    b.get("violation_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
                 ));
                 strategy_steps.push("Inspect the exact forbidden cross-module import edge and identify why the lower/inner module imports the outer module.".to_string());
                 strategy_steps.push("Eliminate the violation via dependency inversion (trait/interface hook in the core module) or moving shared pure types to the foundation module — NEVER weaken the boundary rule.".to_string());
-                verify_cmds.push(format!("leio-code --repo {} signals --category boundary --fail-on red", self.repo_root.display()));
+                verify_cmds.push(format!(
+                    "leio-code --repo {} signals --category boundary --fail-on red",
+                    self.repo_root.display()
+                ));
                 verify_cmds.push(test_cmd.clone());
             }
             "diff_blast_radius" => {
@@ -1893,8 +2019,14 @@ impl ObservatoryStore {
                     .filter_map(Value::as_str)
                     .take(8)
                     .collect();
-                let hop1_cnt = diff.pointer("/counts/hop1_importers").and_then(Value::as_u64).unwrap_or(0);
-                let hop2_cnt = diff.pointer("/counts/hop2_importers").and_then(Value::as_u64).unwrap_or(0);
+                let hop1_cnt = diff
+                    .pointer("/counts/hop1_importers")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let hop2_cnt = diff
+                    .pointer("/counts/hop2_importers")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
                 context_blocks.push(format!(
                     "Live Dirty-Tree Blast Radius: {hop1_cnt} direct (hop-1) and {hop2_cnt} transitive (hop-2) importers."
                 ));
@@ -1908,17 +2040,24 @@ impl ObservatoryStore {
                 } else {
                     verify_cmds.push(test_cmd.clone());
                 }
-                verify_cmds.push(format!("leio-code --repo {} signals", self.repo_root.display()));
+                verify_cmds.push(format!(
+                    "leio-code --repo {} signals",
+                    self.repo_root.display()
+                ));
             }
             "co_edit" => {
                 let partner = target.get("path").and_then(Value::as_str).unwrap_or("");
                 if !partner.is_empty() {
-                    context_blocks.push(format!("Untouched Historical Co-Edit Partner: `{partner}`"));
+                    context_blocks
+                        .push(format!("Untouched Historical Co-Edit Partner: `{partner}`"));
                 }
                 strategy_steps.push("Compare the current `git diff` on the modified trigger files against the untouched historical co-edit partner.".to_string());
                 strategy_steps.push("Determine concretely whether a companion doc, schema, contract, fixture, or test update is required; if intentionally untouched, state why with evidence.".to_string());
                 verify_cmds.push(test_cmd.clone());
-                verify_cmds.push(format!("leio-code --repo {} signals --category co_edit", self.repo_root.display()));
+                verify_cmds.push(format!(
+                    "leio-code --repo {} signals --category co_edit",
+                    self.repo_root.display()
+                ));
             }
             "fca_coupling" => {
                 if let Some(cid) = target.get("conceptId").and_then(Value::as_str)
@@ -1940,7 +2079,10 @@ impl ObservatoryStore {
                         .filter_map(|m| m.get("object_id").and_then(Value::as_str))
                         .take(8)
                         .collect();
-                    context_blocks.push(format!("FCA Concept `{cid}` intents: {}", intents.join(", ")));
+                    context_blocks.push(format!(
+                        "FCA Concept `{cid}` intents: {}",
+                        intents.join(", ")
+                    ));
                     if !members.is_empty() {
                         context_blocks.push(format!("FCA Member objects: {}", members.join(", ")));
                     }
@@ -1959,11 +2101,26 @@ impl ObservatoryStore {
                 if !sym_ref.is_empty()
                     && let Some(detail) = self.get_symbol_detail(sym_ref)
                 {
-                    let qn = detail.pointer("/symbol/qual_name").and_then(Value::as_str).unwrap_or(sym_ref);
-                    let sp = detail.pointer("/symbol/path").and_then(Value::as_str).unwrap_or("");
-                    let sl = detail.pointer("/symbol/line").and_then(Value::as_u64).unwrap_or(1);
-                    let tc = detail.get("total_callers").and_then(Value::as_u64).unwrap_or(0);
-                    let te = detail.get("total_callees").and_then(Value::as_u64).unwrap_or(0);
+                    let qn = detail
+                        .pointer("/symbol/qual_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(sym_ref);
+                    let sp = detail
+                        .pointer("/symbol/path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let sl = detail
+                        .pointer("/symbol/line")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1);
+                    let tc = detail
+                        .get("total_callers")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let te = detail
+                        .get("total_callees")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
                     context_blocks.push(format!(
                         "Symbol Anchor: `{qn}` at `{sp}:{sl}` ({tc} callers, {te} callees)."
                     ));
@@ -1979,13 +2136,19 @@ impl ObservatoryStore {
             "doctor" => {
                 strategy_steps.push("Run `leio-code doctor all` (or the flagged doctor suite) to capture exact failing locations.".to_string());
                 strategy_steps.push("For dead-code `review` candidates, verify there is no dynamic dispatch, reflection, FFI export, or macro invocation before removing anything.".to_string());
-                verify_cmds.push(format!("leio-code --repo {} doctor all", self.repo_root.display()));
+                verify_cmds.push(format!(
+                    "leio-code --repo {} doctor all",
+                    self.repo_root.display()
+                ));
                 verify_cmds.push(test_cmd.clone());
             }
             "artifacts" | "coherence" => {
                 strategy_steps.push("Refresh `.leio-code/` index, code-graph, formal-context, and compiled knowledge exports so formal OWL functor coherence is 1.000.".to_string());
                 verify_cmds.push(format!("leio-code --repo {} index && leio-code --repo {} export formal-context && leio-code --repo {} knowledge compile", self.repo_root.display(), self.repo_root.display(), self.repo_root.display()));
-                verify_cmds.push(format!("leio-code --repo {} signals --fail-on red", self.repo_root.display()));
+                verify_cmds.push(format!(
+                    "leio-code --repo {} signals --fail-on red",
+                    self.repo_root.display()
+                ));
             }
             _ => {
                 let md = triage
@@ -1998,7 +2161,10 @@ impl ObservatoryStore {
                 strategy_steps.push("Resolve RED ALERTS first (stop/blockers), then verify WARNING FLAGS, then execute ordered CLEAR INSTRUCTIONS.".to_string());
                 strategy_steps.push("Use `leio-code` CLI/MCP tools for callers, paths, and fail-closed `knowledge explain` before broad greps.".to_string());
                 verify_cmds.push(test_cmd.clone());
-                verify_cmds.push(format!("leio-code --repo {} signals", self.repo_root.display()));
+                verify_cmds.push(format!(
+                    "leio-code --repo {} signals",
+                    self.repo_root.display()
+                ));
             }
         }
 
@@ -2027,7 +2193,10 @@ impl ObservatoryStore {
             }
         }
         if !context_blocks.is_empty() {
-            sections.push(format!("## Grounded LEIO Context\n{}", context_blocks.join("\n")));
+            sections.push(format!(
+                "## Grounded LEIO Context\n{}",
+                context_blocks.join("\n")
+            ));
         }
         sections.push(format!(
             "## Task-Adaptive Strategy\n{}",
@@ -2061,12 +2230,19 @@ impl ObservatoryStore {
 
     fn run_sparql_in_process(&self, query: &str) -> Value {
         let t0 = Instant::now();
-        let was_warm = self.formal_store.lock().map(|g| g.is_some()).unwrap_or(false);
+        let was_warm = self
+            .formal_store
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
         match self.warm_formal_store() {
             Ok(store) => {
                 let envelope = sparql_with_store(&store, query, 50);
                 let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
-                let ok = envelope.warnings.iter().all(|w| !w.to_lowercase().contains("error"));
+                let ok = envelope
+                    .warnings
+                    .iter()
+                    .all(|w| !w.to_lowercase().contains("error"));
                 json!({
                     "ok": ok,
                     "in_process": true,
@@ -2214,7 +2390,11 @@ impl ObservatoryStore {
                 .or_else(|| e.get("iri"))
                 .and_then(Value::as_str)
                 .map(str::to_owned)
-                .or_else(|| by_loc.get(&(fpath.to_string(), line, qname.to_string())).cloned())
+                .or_else(|| {
+                    by_loc
+                        .get(&(fpath.to_string(), line, qname.to_string()))
+                        .cloned()
+                })
                 .unwrap_or_default();
             let (category, reason) = classify_dead_code(qname, fpath);
             items.push(json!({
@@ -2313,10 +2493,20 @@ impl ClaudeSolveManager {
             .output();
         match out {
             Ok(res) if res.status.success() => {
-                let parsed: Value = serde_json::from_slice(&res.stdout).unwrap_or_else(|_| json!({}));
-                let logged_in = parsed.get("loggedIn").and_then(Value::as_bool).unwrap_or(false);
-                let auth_method = parsed.get("authMethod").and_then(Value::as_str).unwrap_or("");
-                let api_provider = parsed.get("apiProvider").and_then(Value::as_str).unwrap_or("");
+                let parsed: Value =
+                    serde_json::from_slice(&res.stdout).unwrap_or_else(|_| json!({}));
+                let logged_in = parsed
+                    .get("loggedIn")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let auth_method = parsed
+                    .get("authMethod")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let api_provider = parsed
+                    .get("apiProvider")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let sub_type = parsed
                     .get("subscriptionType")
                     .and_then(Value::as_str)
@@ -2365,14 +2555,22 @@ impl ClaudeSolveManager {
 
     fn start_solve(&self, store: &Arc<ObservatoryStore>, req: &Map<String, Value>) -> Value {
         let status = self.probe_status();
-        if !status.get("available").and_then(Value::as_bool).unwrap_or(false) {
+        if !status
+            .get("available")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
             return json!({
                 "ok": false,
                 "error": "Claude Code CLI (`claude`) was not found on PATH or ~/.local/bin/claude.",
                 "claude_status": status,
             });
         }
-        if !status.get("uses_subscription").and_then(Value::as_bool).unwrap_or(false) {
+        if !status
+            .get("uses_subscription")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
             return json!({
                 "ok": false,
                 "error": "Claude Code CLI is not signed into a claude.ai Enterprise/Max subscription. Run `claude auth login` first.",
@@ -2380,7 +2578,12 @@ impl ClaudeSolveManager {
             });
         }
 
-        let bin = PathBuf::from(status.get("binary").and_then(Value::as_str).unwrap_or("claude"));
+        let bin = PathBuf::from(
+            status
+                .get("binary")
+                .and_then(Value::as_str)
+                .unwrap_or("claude"),
+        );
         let raw_mode = req.get("mode").and_then(Value::as_str).unwrap_or("plan");
         let mode = match raw_mode {
             "plan" | "acceptEdits" | "auto" => raw_mode.to_string(),
@@ -2400,12 +2603,25 @@ impl ClaudeSolveManager {
 
         let attempts: Vec<(String, String)> = match raw_model {
             "" | "auto_fable" => vec![
-                ("claude-fable-5-2".to_string(), raw_effort.clone().unwrap_or_else(|| "low".to_string())),
+                (
+                    "claude-fable-5-2".to_string(),
+                    raw_effort.clone().unwrap_or_else(|| "low".to_string()),
+                ),
                 ("claude-sonnet-5-5".to_string(), "high".to_string()),
             ],
-            m if m.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')) => {
-                let default_eff = if m.contains("fable") || m.contains("haiku") { "low" } else { "high" };
-                vec![(m.to_string(), raw_effort.unwrap_or_else(|| default_eff.to_string()))]
+            m if m
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')) =>
+            {
+                let default_eff = if m.contains("fable") || m.contains("haiku") {
+                    "low"
+                } else {
+                    "high"
+                };
+                vec![(
+                    m.to_string(),
+                    raw_effort.unwrap_or_else(|| default_eff.to_string()),
+                )]
             }
             _ => vec![
                 ("claude-fable-5-2".to_string(), "low".to_string()),
@@ -2425,16 +2641,16 @@ impl ClaudeSolveManager {
                 .compose_adaptive_prompt(req)
                 .get("prompt")
                 .and_then(Value::as_str)
-                .unwrap_or("Run `leio-code signals` and address the highest-priority repository findings.")
+                .unwrap_or(
+                    "Run `leio-code signals` and address the highest-priority repository findings.",
+                )
                 .to_string()
         };
 
         let job_num = self.next_id.fetch_add(1, Ordering::Relaxed);
         let job_id = format!("claude-solve-{job_num}");
         let primary_desc = format!("{} (effort: {})", attempts[0].0, attempts[0].1);
-        let fallback_desc = attempts
-            .get(1)
-            .map(|(m, e)| format!("{m} (effort: {e})"));
+        let fallback_desc = attempts.get(1).map(|(m, e)| format!("{m} (effort: {e})"));
         let job = Arc::new(ClaudeSolveJob {
             id: job_id.clone(),
             repo: store.slug.clone(),
@@ -2522,7 +2738,9 @@ impl ClaudeSolveManager {
                     Ok(c) => c,
                     Err(err) => {
                         if let Ok(mut evs) = job_bg.events.lock() {
-                            evs.push(json!({ "kind": "stderr", "text": format!("spawn failed: {err}") }));
+                            evs.push(
+                                json!({ "kind": "stderr", "text": format!("spawn failed: {err}") }),
+                            );
                         }
                         last_code = -1;
                         last_is_error = true;
@@ -2561,7 +2779,9 @@ impl ClaudeSolveManager {
                         };
                         let ev_type = v.get("type").and_then(Value::as_str).unwrap_or("");
                         match ev_type {
-                            "system" if v.get("subtype").and_then(Value::as_str) == Some("init") => {
+                            "system"
+                                if v.get("subtype").and_then(Value::as_str) == Some("init") =>
+                            {
                                 if let Ok(mut evs) = job_bg.events.lock() {
                                     evs.push(json!({
                                         "kind": "init",
@@ -2572,14 +2792,18 @@ impl ClaudeSolveManager {
                                 }
                             }
                             "assistant" => {
-                                if let Some(blocks) = v
-                                    .pointer("/message/content")
-                                    .and_then(Value::as_array)
+                                if let Some(blocks) =
+                                    v.pointer("/message/content").and_then(Value::as_array)
                                 {
                                     for blk in blocks {
-                                        match blk.get("type").and_then(Value::as_str).unwrap_or("") {
+                                        match blk.get("type").and_then(Value::as_str).unwrap_or("")
+                                        {
                                             "text" => {
-                                                let txt = blk.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                                                let txt = blk
+                                                    .get("text")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or("")
+                                                    .trim();
                                                 if !txt.is_empty() {
                                                     if let Ok(mut ft) = job_bg.final_text.lock() {
                                                         if !ft.is_empty() {
@@ -2588,13 +2812,21 @@ impl ClaudeSolveManager {
                                                         ft.push_str(txt);
                                                     }
                                                     if let Ok(mut evs) = job_bg.events.lock() {
-                                                        evs.push(json!({ "kind": "text", "text": txt }));
+                                                        evs.push(
+                                                            json!({ "kind": "text", "text": txt }),
+                                                        );
                                                     }
                                                 }
                                             }
                                             "tool_use" => {
-                                                let name = blk.get("name").and_then(Value::as_str).unwrap_or("tool");
-                                                let input = blk.get("input").cloned().unwrap_or_else(|| json!({}));
+                                                let name = blk
+                                                    .get("name")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or("tool");
+                                                let input = blk
+                                                    .get("input")
+                                                    .cloned()
+                                                    .unwrap_or_else(|| json!({}));
                                                 let detail = input
                                                     .get("file_path")
                                                     .or_else(|| input.get("path"))
@@ -2621,7 +2853,8 @@ impl ClaudeSolveManager {
                             }
                             "result" => {
                                 let res_txt = v.get("result").and_then(Value::as_str).unwrap_or("");
-                                let is_err = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                                let is_err =
+                                    v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                                 if is_err {
                                     attempt_err = true;
                                 }
@@ -2692,11 +2925,7 @@ impl ClaudeSolveManager {
     }
 
     fn get_job_status(&self, job_id: &str, since: usize) -> Value {
-        let job = self
-            .jobs
-            .lock()
-            .ok()
-            .and_then(|m| m.get(job_id).cloned());
+        let job = self.jobs.lock().ok().and_then(|m| m.get(job_id).cloned());
         let Some(job) = job else {
             return json!({ "ok": false, "error": format!("unknown solve job: {job_id}") });
         };
@@ -2709,7 +2938,11 @@ impl ClaudeSolveManager {
             Vec::new()
         };
         let final_text = job.final_text.lock().map(|t| t.clone()).unwrap_or_default();
-        let usage = job.usage.lock().map(|u| u.clone()).unwrap_or_else(|_| json!({}));
+        let usage = job
+            .usage
+            .lock()
+            .map(|u| u.clone())
+            .unwrap_or_else(|_| json!({}));
         let exit_code = job.exit_code.lock().ok().and_then(|c| *c);
         json!({
             "ok": true,
@@ -2727,11 +2960,7 @@ impl ClaudeSolveManager {
     }
 
     fn cancel_job(&self, job_id: &str) -> Value {
-        let job = self
-            .jobs
-            .lock()
-            .ok()
-            .and_then(|m| m.get(job_id).cloned());
+        let job = self.jobs.lock().ok().and_then(|m| m.get(job_id).cloned());
         let Some(job) = job else {
             return json!({ "ok": false, "error": format!("unknown solve job: {job_id}") });
         };
@@ -2795,7 +3024,11 @@ impl MultiRepoHub {
         {
             return Arc::clone(found);
         }
-        let active = self.active_slug.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let active = self
+            .active_slug
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         self.repos
             .iter()
             .find(|r| r.slug == active)
@@ -2804,12 +3037,20 @@ impl MultiRepoHub {
     }
 
     fn list_repos(&self) -> Value {
-        let active = self.active_slug.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let active = self
+            .active_slug
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let list: Vec<Value> = self
             .repos
             .iter()
             .map(|r| {
-                let st = r.data.read().map(|d| d.loading_state.clone()).unwrap_or_default();
+                let st = r
+                    .data
+                    .read()
+                    .map(|d| d.loading_state.clone())
+                    .unwrap_or_default();
                 json!({
                     "slug": r.slug,
                     "root": r.repo_root.display().to_string(),
@@ -3272,9 +3513,7 @@ fn load_boundary_rules(config_path: &Path) -> Vec<BoundaryRule> {
 
 fn rule_matches(rule: &BoundaryRule, src: &str, dst: &str) -> bool {
     let m = |pat: &str, val: &str| {
-        pat == "*"
-            || pat == val
-            || (pat.ends_with('*') && val.starts_with(&pat[..pat.len() - 1]))
+        pat == "*" || pat == val || (pat.ends_with('*') && val.starts_with(&pat[..pat.len() - 1]))
     };
     m(&rule.from, src) && m(&rule.to, dst)
 }
@@ -3395,19 +3634,25 @@ fn extract_facets(index_path: &Path, repo_root: &Path) -> Value {
         .into_iter()
         .map(|(name, occs)| {
             let n = occs.len();
-            (n, json!({ "name": name, "occurrences": n, "locations": occs }))
+            (
+                n,
+                json!({ "name": name, "occurrences": n, "locations": occs }),
+            )
         })
         .collect();
-    env_rows.sort_by(|a, b| b.0.cmp(&a.0));
+    env_rows.sort_by_key(|b| std::cmp::Reverse(b.0));
 
     let mut redis_rows: Vec<(usize, Value)> = redis_map
         .into_iter()
         .map(|(key, occs)| {
             let n = occs.len();
-            (n, json!({ "name": key, "occurrences": n, "locations": occs }))
+            (
+                n,
+                json!({ "name": key, "occurrences": n, "locations": occs }),
+            )
         })
         .collect();
-    redis_rows.sort_by(|a, b| b.0.cmp(&a.0));
+    redis_rows.sort_by_key(|b| std::cmp::Reverse(b.0));
 
     let cart_rows: Vec<Value> = cartridge_files
         .into_iter()
@@ -3455,22 +3700,36 @@ fn module_zone_of_path(path: &str) -> String {
 
 fn classify_dead_code(name: &str, path: &str) -> (&'static str, &'static str) {
     let low = path.to_lowercase();
-    if name.contains("tests::") || low.contains("/tests/") || low.starts_with("tests/") || name.contains("test_") {
+    if name.contains("tests::")
+        || low.contains("/tests/")
+        || low.starts_with("tests/")
+        || name.contains("test_")
+    {
         return ("test", "Test suite / harness entrypoint");
     }
     if name.starts_with("lbc_wasm_") || name.starts_with("ffi_") || low.contains("/ffi/") {
         return ("ffi-export", "Extern C / FFI / WASM ABI entrypoint");
     }
-    if matches!(name, "main" | "usage" | "run_cli") || low.ends_with("main.rs") || low.ends_with("__main__.py") {
+    if matches!(name, "main" | "usage" | "run_cli")
+        || low.ends_with("main.rs")
+        || low.ends_with("__main__.py")
+    {
         return ("cli-entry", "CLI / binary entrypoint");
     }
-    if name.ends_with("::forward") || name.starts_with("do_") || name.starts_with("on_") || name.starts_with("handle_") {
+    if name.ends_with("::forward")
+        || name.starts_with("do_")
+        || name.starts_with("on_")
+        || name.starts_with("handle_")
+    {
         return ("framework-hook", "Framework / dynamic dispatch callback");
     }
     if low.starts_with("scripts/") || low.starts_with("tools/") {
         return ("script-tool", "Standalone script / tool entrypoint");
     }
-    ("review", "Zero indexed callers/importers — inspect manually")
+    (
+        "review",
+        "Zero indexed callers/importers — inspect manually",
+    )
 }
 
 fn discover_kbs_in_process(repo_root: &Path) -> (Vec<String>, Option<String>) {
@@ -3484,7 +3743,11 @@ fn discover_kbs_in_process(repo_root: &Path) -> (Vec<String>, Option<String>) {
             matching.push(name.clone());
         }
     }
-    let names = if matching.is_empty() { all } else { matching.clone() };
+    let names = if matching.is_empty() {
+        all
+    } else {
+        matching.clone()
+    };
     let slug = repo_root
         .file_name()
         .and_then(|s| s.to_str())
@@ -3525,7 +3788,9 @@ fn scan_formal_predicates(formal_nq: &Path) -> (Vec<Value>, bool) {
             && pred.ends_with('>')
             && pred.len() > 2
         {
-            *counts.entry(pred[1..pred.len() - 1].to_string()).or_insert(0) += 1;
+            *counts
+                .entry(pred[1..pred.len() - 1].to_string())
+                .or_insert(0) += 1;
         }
     }
     let mut pairs: Vec<(String, usize)> = counts.into_iter().collect();
@@ -3554,13 +3819,21 @@ fn build_indices(d: &mut StoreData) {
 
     if let Some(concepts) = d.lattice.get("concepts").and_then(Value::as_array) {
         for c in concepts {
-            let Some(cid) = c.get("id").and_then(Value::as_str) else { continue };
+            let Some(cid) = c.get("id").and_then(Value::as_str) else {
+                continue;
+            };
             d.concepts_by_id.insert(cid.to_string(), c.clone());
             let fam = c.get("family").and_then(Value::as_str).unwrap_or("other");
             *fam_counts.entry(fam.to_string()).or_insert(0) += 1;
 
-            let p_len = c.get("parents").and_then(Value::as_array).map_or(0, Vec::len);
-            let c_len = c.get("children").and_then(Value::as_array).map_or(0, Vec::len);
+            let p_len = c
+                .get("parents")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let c_len = c
+                .get("children")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
             if default_concept.is_empty() && p_len >= 1 && (2..=10).contains(&c_len) {
                 default_concept = cid.to_string();
             }
@@ -3574,7 +3847,10 @@ fn build_indices(d: &mut StoreData) {
             }
         }
         if default_concept.is_empty()
-            && let Some(first) = concepts.first().and_then(|c| c.get("id")).and_then(Value::as_str)
+            && let Some(first) = concepts
+                .first()
+                .and_then(|c| c.get("id"))
+                .and_then(Value::as_str)
         {
             default_concept = first.to_string();
         }
@@ -3631,7 +3907,8 @@ fn build_indices(d: &mut StoreData) {
                 }
             }
         }
-        d.peers_by_concept.insert(cid.clone(), peers.into_iter().collect());
+        d.peers_by_concept
+            .insert(cid.clone(), peers.into_iter().collect());
     }
 
     let files_map = d.qc.get("files").and_then(Value::as_object);
@@ -3715,10 +3992,18 @@ fn build_indices(d: &mut StoreData) {
                 id: sid.clone(),
                 name: name.to_string(),
                 qual_name: qual.to_string(),
-                kind: s.get("kind").and_then(Value::as_str).unwrap_or("symbol").to_string(),
+                kind: s
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("symbol")
+                    .to_string(),
                 path: path.to_string(),
                 line: s.get("line").and_then(Value::as_u64).unwrap_or(1),
-                language: s.get("language").and_then(Value::as_str).unwrap_or("").to_string(),
+                language: s
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
                 module: zone,
                 fan_in,
                 fan_out,
@@ -3732,7 +4017,9 @@ fn build_indices(d: &mut StoreData) {
     let non_test: Vec<&SymbolRow> = d
         .symbol_rows
         .iter()
-        .filter(|r| !(r.module == "tests" || r.path.contains("/tests/") || r.name.starts_with("test_")))
+        .filter(|r| {
+            !(r.module == "tests" || r.path.contains("/tests/") || r.name.starts_with("test_"))
+        })
         .collect();
     let mut pool: Vec<&SymbolRow> = if non_test.len() >= 12 {
         non_test
@@ -3740,10 +4027,20 @@ fn build_indices(d: &mut StoreData) {
         d.symbol_rows.iter().collect()
     };
 
-    pool.sort_by(|a, b| b.fan_in.cmp(&a.fan_in).then_with(|| b.fan_out.cmp(&a.fan_out)).then_with(|| a.qual_name.cmp(&b.qual_name)));
+    pool.sort_by(|a, b| {
+        b.fan_in
+            .cmp(&a.fan_in)
+            .then_with(|| b.fan_out.cmp(&a.fan_out))
+            .then_with(|| a.qual_name.cmp(&b.qual_name))
+    });
     let top_in: Vec<&SymbolRow> = pool.iter().copied().take(12).collect();
 
-    pool.sort_by(|a, b| b.fan_out.cmp(&a.fan_out).then_with(|| b.fan_in.cmp(&a.fan_in)).then_with(|| a.qual_name.cmp(&b.qual_name)));
+    pool.sort_by(|a, b| {
+        b.fan_out
+            .cmp(&a.fan_out)
+            .then_with(|| b.fan_in.cmp(&a.fan_in))
+            .then_with(|| a.qual_name.cmp(&b.qual_name))
+    });
     let top_out: Vec<&SymbolRow> = pool.iter().copied().take(12).collect();
 
     let mut seen_sp: BTreeSet<String> = BTreeSet::new();
@@ -3768,7 +4065,11 @@ fn build_indices(d: &mut StoreData) {
         d.qc.get("file_import_details").and_then(Value::as_object),
     ) {
         for (fid, details) in details_map {
-            let Some(fpath) = files.get(fid).and_then(|v| v.get("path")).and_then(Value::as_str) else {
+            let Some(fpath) = files
+                .get(fid)
+                .and_then(|v| v.get("path"))
+                .and_then(Value::as_str)
+            else {
                 continue;
             };
             let src_zone = module_zone_of_path(fpath);
@@ -3777,7 +4078,10 @@ fn build_indices(d: &mut StoreData) {
                     if let Some(cands) = item.get("candidate_paths").and_then(Value::as_array) {
                         for cp in cands.iter().filter_map(Value::as_str) {
                             if cp != fpath {
-                                rev_sets.entry(cp.to_string()).or_default().insert(fpath.to_string());
+                                rev_sets
+                                    .entry(cp.to_string())
+                                    .or_default()
+                                    .insert(fpath.to_string());
                             }
                             let tgt_zone = module_zone_of_path(cp);
                             if tgt_zone != src_zone {
@@ -3805,8 +4109,10 @@ fn build_indices(d: &mut StoreData) {
 
     let mut all_zones: Vec<String> = zone_file_counts.keys().cloned().collect();
     all_zones.sort_by(|a, b| {
-        let wa = zone_symbol_counts.get(a).copied().unwrap_or(0) + zone_file_counts.get(a).copied().unwrap_or(0) * 5;
-        let wb = zone_symbol_counts.get(b).copied().unwrap_or(0) + zone_file_counts.get(b).copied().unwrap_or(0) * 5;
+        let wa = zone_symbol_counts.get(a).copied().unwrap_or(0)
+            + zone_file_counts.get(a).copied().unwrap_or(0) * 5;
+        let wb = zone_symbol_counts.get(b).copied().unwrap_or(0)
+            + zone_file_counts.get(b).copied().unwrap_or(0) * 5;
         wb.cmp(&wa).then_with(|| a.cmp(b))
     });
     let total_modules = all_zones.len();
@@ -3839,8 +4145,13 @@ fn build_indices(d: &mut StoreData) {
             .filter(|((s, t), _)| s == z && top_set.contains(t))
             .map(|(_, (c, _))| *c)
             .sum();
-        let is_core = (in_weight > out_weight && in_weight > 0) || (deps.is_empty() && !rdeps.is_empty());
-        let tier = if is_core { "Core / Foundation" } else { "Application / Outer" };
+        let is_core =
+            (in_weight > out_weight && in_weight > 0) || (deps.is_empty() && !rdeps.is_empty());
+        let tier = if is_core {
+            "Core / Foundation"
+        } else {
+            "Application / Outer"
+        };
         let primary_lang = zone_lang_counts
             .get(z)
             .and_then(|m| m.iter().max_by_key(|(_, c)| *c).map(|(l, _)| l.clone()))
@@ -3873,7 +4184,7 @@ fn build_indices(d: &mut StoreData) {
         .filter(|((s, t), _)| top_set.contains(s) && top_set.contains(t))
         .map(|(k, (c, _))| (k, c))
         .collect();
-    edges_sorted.sort_by(|a, b| b.1.cmp(&a.1));
+    edges_sorted.sort_by_key(|b| std::cmp::Reverse(b.1));
     let edges: Vec<Value> = edges_sorted
         .into_iter()
         .take(60)
@@ -3893,8 +4204,12 @@ fn build_indices(d: &mut StoreData) {
     // Callee adjacency list for instant multi-hop BFS
     if let Some(callees_obj) = callees_map {
         for (src_iri, arr_val) in callees_obj {
-            let Some(&src_idx) = d.symbols_by_id.get(src_iri) else { continue };
-            let Some(arr) = arr_val.as_array() else { continue };
+            let Some(&src_idx) = d.symbols_by_id.get(src_iri) else {
+                continue;
+            };
+            let Some(arr) = arr_val.as_array() else {
+                continue;
+            };
             let mut nexts: Vec<usize> = Vec::new();
             for item in arr {
                 let tid = item.as_str().or_else(|| {
@@ -3928,12 +4243,18 @@ fn build_indices(d: &mut StoreData) {
     let mut tangled_raw: Vec<(f64, Value)> = Vec::new();
     if let Some(mems) = memberships {
         for (obj_id, info) in mems {
-            let Some(fpath) = obj_id.strip_prefix("file:") else { continue };
+            let Some(fpath) = obj_id.strip_prefix("file:") else {
+                continue;
+            };
             if fpath.contains("/tests/") || fpath.starts_with("tests/") {
                 continue;
             }
-            let Some(cid) = info.get("concept_id").and_then(Value::as_str) else { continue };
-            let Some(concept) = d.concepts_by_id.get(cid) else { continue };
+            let Some(cid) = info.get("concept_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(concept) = d.concepts_by_id.get(cid) else {
+                continue;
+            };
             let intents = concept.get("intent").and_then(Value::as_array);
             let intent_len = intents.map_or(0, Vec::len);
             let topic_count = intents
@@ -3966,28 +4287,52 @@ fn build_indices(d: &mut StoreData) {
     let tangled_json: Vec<Value> = tangled_raw.into_iter().take(15).map(|x| x.1).collect();
 
     let mut twins: Vec<Value> = Vec::new();
-    let mut concepts_sorted: Vec<(&String, &Vec<ConceptMember>)> =
-        d.members_by_concept.iter().filter(|(_, ms)| ms.len() >= 2).collect();
+    let mut concepts_sorted: Vec<(&String, &Vec<ConceptMember>)> = d
+        .members_by_concept
+        .iter()
+        .filter(|(_, ms)| ms.len() >= 2)
+        .collect();
     concepts_sorted.sort_by(|a, b| {
-        let ia = d.concepts_by_id.get(a.0).and_then(|c| c.get("intent")).and_then(Value::as_array).map_or(0, Vec::len);
-        let ib = d.concepts_by_id.get(b.0).and_then(|c| c.get("intent")).and_then(Value::as_array).map_or(0, Vec::len);
+        let ia = d
+            .concepts_by_id
+            .get(a.0)
+            .and_then(|c| c.get("intent"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let ib = d
+            .concepts_by_id
+            .get(b.0)
+            .and_then(|c| c.get("intent"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
         ib.cmp(&ia).then_with(|| a.1.len().cmp(&b.1.len()))
     });
     for (cid, ms) in concepts_sorted {
         let file_members: Vec<&ConceptMember> = ms
             .iter()
-            .filter(|m| m.kind == "file" && !m.label.ends_with("Cargo.toml") && !m.label.ends_with(".json"))
+            .filter(|m| {
+                m.kind == "file" && !m.label.ends_with("Cargo.toml") && !m.label.ends_with(".json")
+            })
             .collect();
         if file_members.len() < 2 {
             continue;
         }
-        let mods: BTreeSet<String> = file_members.iter().map(|m| module_zone_of_path(&m.label)).collect();
+        let mods: BTreeSet<String> = file_members
+            .iter()
+            .map(|m| module_zone_of_path(&m.label))
+            .collect();
         if mods.len() < 2 {
             continue;
         }
         let concept = d.concepts_by_id.get(cid);
-        let intent_len = concept.and_then(|c| c.get("intent")).and_then(Value::as_array).map_or(0, Vec::len);
-        let label = concept.and_then(|c| c.get("label")).and_then(Value::as_str).unwrap_or(cid);
+        let intent_len = concept
+            .and_then(|c| c.get("intent"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let label = concept
+            .and_then(|c| c.get("label"))
+            .and_then(Value::as_str)
+            .unwrap_or(cid);
         twins.push(json!({
             "concept_id": cid,
             "label": label,
@@ -4032,7 +4377,9 @@ fn read_source_window(
     let start = center_line.saturating_sub(before).max(1);
     let end = (center_line + after).min(all_lines.len());
     let lines: Vec<Value> = if start <= end && !all_lines.is_empty() {
-        (start..=end).map(|n| json!({ "num": n, "text": all_lines[n - 1] })).collect()
+        (start..=end)
+            .map(|n| json!({ "num": n, "text": all_lines[n - 1] }))
+            .collect()
     } else {
         Vec::new()
     };
@@ -4110,7 +4457,13 @@ fn write_response_with_headers(
     let _ = stream.flush();
 }
 
-fn write_response(stream: &mut TcpStream, status: u16, reason: &str, content_type: &str, body: &[u8]) {
+fn write_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+) {
     write_response_with_headers(stream, status, reason, content_type, "", body, false);
 }
 
@@ -4125,7 +4478,13 @@ fn write_json(stream: &mut TcpStream, status: u16, value: &Value) {
         _ => "Internal Server Error",
     };
     let bytes = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
-    write_response(stream, status, reason, "application/json; charset=utf-8", &bytes);
+    write_response(
+        stream,
+        status,
+        reason,
+        "application/json; charset=utf-8",
+        &bytes,
+    );
 }
 
 fn handle_sse(mut stream: TcpStream, store: Arc<ObservatoryStore>) {
@@ -4136,7 +4495,10 @@ fn handle_sse(mut stream: TcpStream, store: Arc<ObservatoryStore>) {
         return;
     }
     let mut last_seq = store.fs_change_seq.load(Ordering::Relaxed);
-    let hello = format!("data: {}\n\n", json!({ "type": "connected", "slug": store.slug, "seq": last_seq }));
+    let hello = format!(
+        "data: {}\n\n",
+        json!({ "type": "connected", "slug": store.slug, "seq": last_seq })
+    );
     if stream.write_all(hello.as_bytes()).is_err() || stream.flush().is_err() {
         return;
     }
@@ -4160,10 +4522,10 @@ fn handle_sse(mut stream: TcpStream, store: Arc<ObservatoryStore>) {
             if stream.write_all(msg.as_bytes()).is_err() || stream.flush().is_err() {
                 break;
             }
-        } else if ticks.is_multiple_of(20) {
-            if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
-                break;
-            }
+        } else if ticks.is_multiple_of(20)
+            && (stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err())
+        {
+            break;
         }
     }
 }
@@ -4208,7 +4570,11 @@ fn handle_connection(mut stream: TcpStream, hub: Arc<MultiRepoHub>) {
         .min(2_000_000);
     let mut body_bytes = vec![0u8; content_len];
     if content_len > 0 && reader.read_exact(&mut body_bytes).is_err() {
-        write_json(&mut stream, 400, &json!({ "error": "incomplete request body" }));
+        write_json(
+            &mut stream,
+            400,
+            &json!({ "error": "incomplete request body" }),
+        );
         return;
     }
     let body_json: Map<String, Value> = if content_len > 0 {
@@ -4242,16 +4608,40 @@ fn handle_connection(mut stream: TcpStream, hub: Arc<MultiRepoHub>) {
             );
         }
         ("GET", "/styles.css") => {
-            write_response(&mut stream, 200, "OK", "text/css; charset=utf-8", STYLES_CSS.as_bytes());
+            write_response(
+                &mut stream,
+                200,
+                "OK",
+                "text/css; charset=utf-8",
+                STYLES_CSS.as_bytes(),
+            );
         }
         ("GET", "/app.js") => {
-            write_response(&mut stream, 200, "OK", "application/javascript; charset=utf-8", APP_JS.as_bytes());
+            write_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/javascript; charset=utf-8",
+                APP_JS.as_bytes(),
+            );
         }
         ("GET", "/hotspots.js") => {
-            write_response(&mut stream, 200, "OK", "application/javascript; charset=utf-8", include_bytes!("../assets/observatory/hotspots.js"));
+            write_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/javascript; charset=utf-8",
+                include_bytes!("../assets/observatory/hotspots.js"),
+            );
         }
         ("GET", "/webmcp.js") => {
-            write_response(&mut stream, 200, "OK", "application/javascript; charset=utf-8", WEBMCP_JS.as_bytes());
+            write_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/javascript; charset=utf-8",
+                WEBMCP_JS.as_bytes(),
+            );
         }
         ("GET", "/.well-known/webmcp.json")
         | ("GET", "/.well-known/webmcp")
@@ -4259,7 +4649,8 @@ fn handle_connection(mut stream: TcpStream, hub: Arc<MultiRepoHub>) {
         | ("GET", "/api/webmcp/manifest.json")
         | ("HEAD", "/.well-known/webmcp.json")
         | ("HEAD", "/.well-known/mcp.json") => {
-            let bytes = serde_json::to_vec(&hub.build_webmcp_manifest()).unwrap_or_else(|_| b"{}".to_vec());
+            let bytes =
+                serde_json::to_vec(&hub.build_webmcp_manifest()).unwrap_or_else(|_| b"{}".to_vec());
             write_response_with_headers(
                 &mut stream,
                 200,
@@ -4305,9 +4696,17 @@ fn handle_connection(mut stream: TcpStream, hub: Arc<MultiRepoHub>) {
         ("POST", "/api/repos/switch") => {
             let slug = body_json.get("slug").and_then(Value::as_str).unwrap_or("");
             if hub.set_active(slug) {
-                write_json(&mut stream, 200, &json!({ "ok": true, "repos": hub.list_repos() }));
+                write_json(
+                    &mut stream,
+                    200,
+                    &json!({ "ok": true, "repos": hub.list_repos() }),
+                );
             } else {
-                write_json(&mut stream, 404, &json!({ "ok": false, "error": format!("unknown repo slug: {slug}") }));
+                write_json(
+                    &mut stream,
+                    404,
+                    &json!({ "ok": false, "error": format!("unknown repo slug: {slug}") }),
+                );
             }
         }
         ("GET", "/api/events") => {
@@ -4333,7 +4732,11 @@ fn handle_connection(mut stream: TcpStream, hub: Arc<MultiRepoHub>) {
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(8)
                 .clamp(1, 16);
-            write_json(&mut stream, 200, &store.find_call_path(from_q, to_q, max_depth));
+            write_json(
+                &mut stream,
+                200,
+                &store.find_call_path(from_q, to_q, max_depth),
+            );
         }
         ("GET", "/api/facets") => {
             let kind = qs.get("kind").map(String::as_str).unwrap_or("");
@@ -4368,17 +4771,33 @@ fn handle_connection(mut stream: TcpStream, hub: Arc<MultiRepoHub>) {
             write_json(&mut stream, 200, &store.set_boundary_rules(rules));
         }
         ("GET", "/api/fca/insights") => {
-            let limit = qs.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(15).clamp(1, 500);
+            let limit = qs
+                .get("limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(15)
+                .clamp(1, 500);
             match store.documentation_queue(qs.contains_key("check"), limit) {
                 Ok(data) => write_json(&mut stream, 200, &data),
-                Err(_) => write_json(&mut stream, 500, &json!({"error":"Could not read the wiki."})),
+                Err(_) => write_json(
+                    &mut stream,
+                    500,
+                    &json!({"error":"Could not read the wiki."}),
+                ),
             }
         }
         ("POST", "/api/fca/document") => {
             if !hotspots::local_editor(&stream, &headers) {
-                write_json(&mut stream, 403, &json!({"error":"Saving requires the local Observatory. Copy the Markdown instead."}));
+                write_json(
+                    &mut stream,
+                    403,
+                    &json!({"error":"Saving requires the local Observatory. Copy the Markdown instead."}),
+                );
             } else if qs.get("repo") != Some(&store.slug) {
-                write_json(&mut stream, 400, &json!({"error":"Select a repository first."}));
+                write_json(
+                    &mut stream,
+                    400,
+                    &json!({"error":"Select a repository first."}),
+                );
             } else {
                 match store.document_symbol(&body_json) {
                     Ok(data) => write_json(&mut stream, 200, &data),
@@ -4401,7 +4820,11 @@ fn handle_connection(mut stream: TcpStream, hub: Arc<MultiRepoHub>) {
             let id = qs.get("id").map(String::as_str).unwrap_or("");
             match store.get_symbol_detail(id) {
                 Some(v) => write_json(&mut stream, 200, &v),
-                None => write_json(&mut stream, 404, &json!({ "error": format!("symbol not found: {id}") })),
+                None => write_json(
+                    &mut stream,
+                    404,
+                    &json!({ "error": format!("symbol not found: {id}") }),
+                ),
             }
         }
         ("GET", "/api/fca/concepts") => {
@@ -4411,7 +4834,11 @@ fn handle_connection(mut stream: TcpStream, hub: Arc<MultiRepoHub>) {
             let id = qs.get("id").map(String::as_str).unwrap_or("");
             match store.get_concept_detail(id) {
                 Some(v) => write_json(&mut stream, 200, &v),
-                None => write_json(&mut stream, 404, &json!({ "error": format!("concept not found: {id}") })),
+                None => write_json(
+                    &mut stream,
+                    404,
+                    &json!({ "error": format!("concept not found: {id}") }),
+                ),
             }
         }
         ("GET", "/api/kb/query") => {
@@ -4433,41 +4860,76 @@ fn handle_connection(mut stream: TcpStream, hub: Arc<MultiRepoHub>) {
                 .unwrap_or(6)
                 .clamp(1, 20);
             if q.is_empty() || kb.is_empty() {
-                write_json(&mut stream, 200, &json!({ "ok": true, "in_process": true, "kb": kb, "data": { "hits": [] } }));
+                write_json(
+                    &mut stream,
+                    200,
+                    &json!({ "ok": true, "in_process": true, "kb": kb, "data": { "hits": [] } }),
+                );
             } else {
                 write_json(&mut stream, 200, &store.run_kb_in_process(kb, q, top_k));
             }
         }
         ("GET", "/api/source") => {
             let rel = qs.get("path").map(String::as_str).unwrap_or("");
-            let line = qs.get("line").and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).max(1);
-            write_json(&mut stream, 200, &read_source_window(&store.repo_root, rel, line, 10, 45));
+            let line = qs
+                .get("line")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1)
+                .max(1);
+            write_json(
+                &mut stream,
+                200,
+                &read_source_window(&store.repo_root, rel, line, 10, 45),
+            );
         }
         ("POST", "/api/audit/run") => {
             write_json(&mut stream, 200, &store.run_audit_and_dead_code());
         }
         ("POST", "/api/sparql") => {
-            let query = body_json.get("query").and_then(Value::as_str).map(str::trim).unwrap_or("");
+            let query = body_json
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
             if query.is_empty() {
-                write_json(&mut stream, 400, &json!({ "ok": false, "error": "empty SPARQL query" }));
+                write_json(
+                    &mut stream,
+                    400,
+                    &json!({ "ok": false, "error": "empty SPARQL query" }),
+                );
             } else {
                 write_json(&mut stream, 200, &store.run_sparql_in_process(query));
             }
         }
         ("POST", "/api/explain") => {
-            let needle = body_json.get("needle").and_then(Value::as_str).map(str::trim).unwrap_or("");
+            let needle = body_json
+                .get("needle")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
             if needle.is_empty() {
-                write_json(&mut stream, 400, &json!({ "ok": false, "error": "empty explain needle" }));
+                write_json(
+                    &mut stream,
+                    400,
+                    &json!({ "ok": false, "error": "empty explain needle" }),
+                );
             } else {
                 write_json(&mut stream, 200, &store.run_explain_in_process(needle));
             }
         }
         ("POST", "/api/refresh") => {
             store.reload_sync();
-            write_json(&mut stream, 200, &json!({ "ok": true, "overview": store.get_overview() }));
+            write_json(
+                &mut stream,
+                200,
+                &json!({ "ok": true, "overview": store.get_overview() }),
+            );
         }
         ("POST", "/api/bootstrap") => {
-            let force = body_json.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let force = body_json
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             write_json(&mut stream, 200, &store.bootstrap_exports(force));
         }
         ("GET", "/api/claude/status") => {
@@ -4477,7 +4939,11 @@ fn handle_connection(mut stream: TcpStream, hub: Arc<MultiRepoHub>) {
             write_json(&mut stream, 200, &store.compose_adaptive_prompt(&body_json));
         }
         ("POST", "/api/claude/solve") => {
-            write_json(&mut stream, 200, &hub.claude.start_solve(&store, &body_json));
+            write_json(
+                &mut stream,
+                200,
+                &hub.claude.start_solve(&store, &body_json),
+            );
         }
         ("GET", "/api/claude/solve/status") => {
             let job_id = qs.get("job_id").map(String::as_str).unwrap_or("");
@@ -4488,12 +4954,27 @@ fn handle_connection(mut stream: TcpStream, hub: Arc<MultiRepoHub>) {
             write_json(&mut stream, 200, &hub.claude.get_job_status(job_id, since));
         }
         ("POST", "/api/claude/solve/cancel") => {
-            let job_id = body_json.get("job_id").and_then(Value::as_str).unwrap_or("");
+            let job_id = body_json
+                .get("job_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             write_json(&mut stream, 200, &hub.claude.cancel_job(job_id));
         }
-        ("GET", _) => write_json(&mut stream, 404, &json!({ "error": format!("not found: {path}") })),
-        ("POST", _) => write_json(&mut stream, 404, &json!({ "error": format!("unknown endpoint: {path}") })),
-        _ => write_json(&mut stream, 405, &json!({ "error": format!("method not allowed: {method}") })),
+        ("GET", _) => write_json(
+            &mut stream,
+            404,
+            &json!({ "error": format!("not found: {path}") }),
+        ),
+        ("POST", _) => write_json(
+            &mut stream,
+            404,
+            &json!({ "error": format!("unknown endpoint: {path}") }),
+        ),
+        _ => write_json(
+            &mut stream,
+            405,
+            &json!({ "error": format!("method not allowed: {method}") }),
+        ),
     }
 }
 
@@ -4528,7 +5009,10 @@ pub fn run_signals_cli(opts: SignalsCliOptions) -> Result<bool> {
     let mut payload = store.compute_signal_triage();
 
     let sev_filter = opts.severity.trim().to_ascii_lowercase();
-    let cat_filter = opts.category.as_deref().map(|s| s.trim().to_ascii_lowercase());
+    let cat_filter = opts
+        .category
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase());
 
     let filter_arr = |val: &Value, keep_sev: bool| -> Vec<Value> {
         if !keep_sev {
@@ -4549,9 +5033,18 @@ pub fn run_signals_cli(opts: SignalsCliOptions) -> Result<bool> {
             .collect()
     };
 
-    let keep_red = matches!(sev_filter.as_str(), "" | "all" | "red" | "red_alert" | "critical");
-    let keep_warn = matches!(sev_filter.as_str(), "" | "all" | "warn" | "warning" | "warnings");
-    let keep_inst = matches!(sev_filter.as_str(), "" | "all" | "inst" | "instruction" | "instructions" | "info");
+    let keep_red = matches!(
+        sev_filter.as_str(),
+        "" | "all" | "red" | "red_alert" | "critical"
+    );
+    let keep_warn = matches!(
+        sev_filter.as_str(),
+        "" | "all" | "warn" | "warning" | "warnings"
+    );
+    let keep_inst = matches!(
+        sev_filter.as_str(),
+        "" | "all" | "inst" | "instruction" | "instructions" | "info"
+    );
 
     let reds = filter_arr(&payload["red_alerts"], keep_red);
     let warns = filter_arr(&payload["warnings"], keep_warn);
@@ -4610,8 +5103,14 @@ pub fn run_signals_cli(opts: SignalsCliOptions) -> Result<bool> {
                 .unwrap_or("")
         );
     } else {
-        let repo_name = payload.get("repo").and_then(Value::as_str).unwrap_or("repo");
-        let timing = payload.get("timing_ms").and_then(Value::as_f64).unwrap_or(0.0);
+        let repo_name = payload
+            .get("repo")
+            .and_then(Value::as_str)
+            .unwrap_or("repo");
+        let timing = payload
+            .get("timing_ms")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
         println!(
             "LEIO Signal Triage · {repo_name} [{status}] ({} red alert(s), {} warning(s), {} instruction(s) · {timing:.1} ms)",
             reds.len(),
@@ -4624,7 +5123,10 @@ pub fn run_signals_cli(opts: SignalsCliOptions) -> Result<bool> {
             }
             println!("\n{heading} ({})", items.len());
             for (idx, item) in items.iter().enumerate() {
-                let cat = item.get("category").and_then(Value::as_str).unwrap_or("general");
+                let cat = item
+                    .get("category")
+                    .and_then(Value::as_str)
+                    .unwrap_or("general");
                 let title = item.get("title").and_then(Value::as_str).unwrap_or("");
                 let ev = item.get("evidence").and_then(Value::as_str).unwrap_or("");
                 let dir = item
@@ -4692,8 +5194,14 @@ mod tests {
 
     #[test]
     fn module_zone_detects_crates_cartridges_and_top_level() {
-        assert_eq!(module_zone_of_path("crates/lbc-vm/src/machine.rs"), "lbc-vm");
-        assert_eq!(module_zone_of_path("cartridges/atlas/manifest.json"), "cartridges/atlas");
+        assert_eq!(
+            module_zone_of_path("crates/lbc-vm/src/machine.rs"),
+            "lbc-vm"
+        );
+        assert_eq!(
+            module_zone_of_path("cartridges/atlas/manifest.json"),
+            "cartridges/atlas"
+        );
         assert_eq!(module_zone_of_path("app/atlas_brain/leio_bridge.py"), "app");
         assert_eq!(module_zone_of_path("README.md"), "root");
     }
@@ -4701,12 +5209,25 @@ mod tests {
     #[test]
     fn boundary_rules_match_exact_and_wildcards() {
         let rules = vec![
-            BoundaryRule { from: "lbc-kernel".into(), to: "lbc-profile".into(), note: "tcb".into() },
-            BoundaryRule { from: "lbc-*".into(), to: "scripts".into(), note: "no scripts".into() },
+            BoundaryRule {
+                from: "lbc-kernel".into(),
+                to: "lbc-profile".into(),
+                note: "tcb".into(),
+            },
+            BoundaryRule {
+                from: "lbc-*".into(),
+                to: "scripts".into(),
+                note: "no scripts".into(),
+            },
         ];
         let edges = vec![
             ("lbc-kernel".into(), "lbc-vm".into(), 5, vec!["a.rs".into()]),
-            ("lbc-kernel".into(), "lbc-profile".into(), 2, vec!["b.rs".into()]),
+            (
+                "lbc-kernel".into(),
+                "lbc-profile".into(),
+                2,
+                vec!["b.rs".into()],
+            ),
             ("lbc-isa".into(), "scripts".into(), 1, vec!["c.rs".into()]),
         ];
         let eval = evaluate_boundaries(&rules, &edges);
@@ -4717,15 +5238,27 @@ mod tests {
     #[test]
     fn percent_decode_and_query_parsing_handle_encoded_uris() {
         let qs = parse_query("id=fca%3Atopic-machine%3A181&q=hello+world&limit=25");
-        assert_eq!(qs.get("id").map(String::as_str), Some("fca:topic-machine:181"));
+        assert_eq!(
+            qs.get("id").map(String::as_str),
+            Some("fca:topic-machine:181")
+        );
         assert_eq!(qs.get("q").map(String::as_str), Some("hello world"));
         assert_eq!(qs.get("limit").map(String::as_str), Some("25"));
     }
 
     #[test]
     fn dead_code_classifier_separates_entrypoints_from_review() {
-        assert_eq!(classify_dead_code("tests::foo", "crates/x/src/lib.rs").0, "test");
-        assert_eq!(classify_dead_code("lbc_wasm_verify", "crates/lbc-ffi/src/lib.rs").0, "ffi-export");
-        assert_eq!(classify_dead_code("helper_unused", "crates/x/src/core.rs").0, "review");
+        assert_eq!(
+            classify_dead_code("tests::foo", "crates/x/src/lib.rs").0,
+            "test"
+        );
+        assert_eq!(
+            classify_dead_code("lbc_wasm_verify", "crates/lbc-ffi/src/lib.rs").0,
+            "ffi-export"
+        );
+        assert_eq!(
+            classify_dead_code("helper_unused", "crates/x/src/core.rs").0,
+            "review"
+        );
     }
 }
