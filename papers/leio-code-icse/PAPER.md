@@ -27,7 +27,7 @@ flowchart LR
     end
 
     subgraph Core["LEIO Code Rust Core (leio-code + leio-knowledge-core)"]
-        Graph["Heterogeneous Operational Graph\n11 Vertex Kinds · 12 Edge Relations\n(src/indexer.rs, src/graph.rs)"]
+        Graph["Heterogeneous Operational Graph\n11 Vertex Kinds · 12 Edge Relations\n(src/indexer.rs, src/code_graph.rs)"]
         FCA["Bitset In-Close Galois Lattice\n2,474 Concepts · Functor Witness\n(src/fca.rs, src/lattice.rs)"]
         SPARQL["Fail-Closed Oxigraph Store\nAnchored-or-Refuse SPARQL\n(crates/leio-knowledge-core)"]
         RRF["Coverage-Calibrated RRF\n+ ACE Co-Edit Playbook\n(src/context.rs, src/playbook.rs)"]
@@ -57,7 +57,7 @@ flowchart LR
 
 ## 2. Formal Foundations
 
-### 2.1 Heterogeneous Operational Repository Graph ([`src/indexer.rs`](../../src/indexer.rs), [`src/graph.rs`](../../src/graph.rs))
+### 2.1 Heterogeneous Operational Repository Graph ([`src/indexer.rs`](../../src/indexer.rs), [`src/code_graph.rs`](../../src/code_graph.rs))
 
 Unlike AST-only graphs where $\mathcal{K}_V = \{\texttt{File}, \texttt{Symbol}\}$, LEIO Code defines a typed, directed multigraph $\mathcal{G} = (V, E, \tau_V, \tau_E, \lambda)$ over 11 vertex domains:
 

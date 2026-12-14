@@ -26,7 +26,7 @@ following export.
 
 ## Install
 
-- Local 18-tool MCP: [install with one prompt](install-stdio.md).
+- Local 19-tool MCP: [install with one prompt](install-stdio.md).
 - Apps SDK / hosted HTTP: [apps-sdk](../apps-sdk/README.md).
 
 Runtime dependencies resolve from the committed lockfiles. No credentials and no

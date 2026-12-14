@@ -9,7 +9,7 @@
 ![LEIO Code: a request becomes bounded context, a code graph, and a persistent navigation session](assets/product-map.svg)
 
 **LEIO Code gives your local coding agent repository context it can act on.**
-A Rust CLI and **18-tool stdio MCP** turn a task into a ranked working set,
+A Rust CLI and **19-tool stdio MCP** turn a task into a ranked working set,
 expose indexed callers and imports, and keep a session cursor as the agent
 explores. Each repository keeps its own index and JSON-LD evidence trail.
 
