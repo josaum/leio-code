@@ -1,0 +1,976 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LEIO Code Observatory</title>
+    <meta name="webmcp-manifest" content="/.well-known/webmcp.json" />
+    <link rel="webmcp-manifest" href="/.well-known/webmcp.json" />
+    <link rel="mcp-manifest" href="/.well-known/mcp.json" />
+    <link rel="alternate" type="text/markdown" href="/llms.txt" title="AI Agent WebMCP Playbook (llms.txt)" />
+    <link rel="alternate" type="text/markdown" href="/llm.txt" title="AI Agent WebMCP Playbook (llm.txt)" />
+    <link rel="alternate" type="text/markdown" href="/llms-full.txt" title="Full AI Agent WebMCP Reference (llms-full.txt)" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 1 22 6v12l-10 5L2 18V6Z' fill='%23047857'/%3E%3Ccircle cx='12' cy='12' r='4' fill='white'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#mainContent">Skip to main content</a>
+    <div class="top-progress" id="topProgress" aria-hidden="true"></div>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand-cluster">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <polygon points="12,2 22,8 22,16 12,22 2,16 2,8" stroke="currentColor" stroke-width="1.8" fill="rgba(5,150,105,0.12)" />
+              <circle cx="12" cy="12" r="3" fill="currentColor" />
+            </svg>
+          </div>
+          <div>
+            <div class="brand-title">
+              <span id="repoTitle">repo</span>
+              <span class="sep">/</span>
+              <span class="muted">LEIO Code Observatory</span>
+            </div>
+            <div class="brand-meta" id="repoMeta">Hydrating .leio-code snapshot…</div>
+          </div>
+        </div>
+
+        <nav class="tabbar" role="tablist" aria-label="Observatory Workflows">
+          <button class="tab-btn active" data-tab="overview" role="tab" aria-selected="true">Attention <span class="tab-count" id="tabCountAlerts" style="display:none">0</span></button>
+          <button class="tab-btn" data-tab="diff" role="tab" aria-selected="false">Changes <span class="tab-count" id="tabCountDiff" style="display:none">0</span></button>
+          <button class="tab-btn" data-tab="graph" role="tab" aria-selected="false">Trace</button>
+          <button class="tab-btn" data-tab="facets" role="tab" aria-selected="false">Wiring <span class="tab-count" id="tabCountFacets" style="display:none">0</span></button>
+          <button class="tab-btn" data-tab="fca" role="tab" aria-selected="false">Structure</button>
+          <button class="tab-btn" data-tab="knowledge" role="tab" aria-selected="false">Proof</button>
+          <button class="tab-btn" data-tab="webmcp" role="tab" aria-selected="false">Agent <span class="tab-count" id="tabCountWebmcp">26</span></button>
+        </nav>
+
+        <div class="topbar-actions">
+          <select id="repoSwitcher" class="select repo-switcher" style="display:none" aria-label="Switch repository"></select>
+          <button class="btn btn-kbd" id="btnCmdPalette" type="button" title="Quick jump to any symbol, concept, tab, or action (Cmd/Ctrl+K)">
+            <span>Search</span>
+            <kbd>⌘K</kbd>
+          </button>
+          <span class="status-pill sse-pill" id="ssePill" title="Live filesystem watcher (SSE)">LIVE</span>
+          <button class="status-pill webmcp-pill" id="webmcpPill" title="Inspect WebMCP tools & status">WEBMCP</button>
+          <button class="btn" id="btnThemeToggle" title="Toggle Light / Dark theme">Dark</button>
+          <button class="btn" id="btnRunAudit" title="Run live leio-code doctor all + dead-code scan">
+            <span class="dot"></span>
+            Audit
+          </button>
+        </div>
+      </header>
+
+      <div class="agent-pin-banner" id="agentPinBanner" style="display:none" role="status" aria-live="polite">
+        <div class="agent-pin-content">
+          <span class="badge badge-cyan" id="agentPinSeverity">AGENT PIN</span>
+          <strong class="mono" id="agentPinTarget"></strong>
+          <span id="agentPinNote"></span>
+        </div>
+        <button class="btn" id="btnDismissPin" type="button">Dismiss</button>
+      </div>
+
+      <div class="bootstrap-banner" id="bootstrapBanner" style="display:none" role="status" aria-live="polite">
+        <div class="agent-pin-content">
+          <span class="badge badge-warn">MISSING EXPORTS</span>
+          <span id="bootstrapBannerText">Some <code>.leio-code</code> artifacts have not been exported yet.</span>
+        </div>
+        <button class="btn btn-primary btn-sm" id="btnBootstrapExports" type="button">Build Missing Exports</button>
+      </div>
+
+      <dialog id="docsEditor" aria-labelledby="docsTitle">
+        <header>
+          <div class="doc-identity">
+            <div id="docsProgress"></div>
+            <h2 id="docsTitle"></h2>
+          </div>
+          <div class="doc-position">
+            <span id="docsPosition"></span>
+            <progress id="docsMeter" aria-label="Verified in this review"></progress>
+          </div>
+          <label class="doc-jump">
+            <span>Jump to</span>
+            <svg class="doc-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            <select id="docsJump" aria-label="Jump to a pending symbol"></select>
+          </label>
+          <button class="doc-icon-btn" id="docsClose" type="button" aria-label="Close editor" title="Close (Esc)"><svg class="doc-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+        </header>
+        <div class="docs-spread">
+          <section class="doc-source" aria-label="Implementation">
+            <div class="docs-line">
+              <svg class="doc-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 3l-4 18"/></svg><strong id="docsPath"></strong>
+              <button class="doc-text-btn" type="button" id="docsInspect">Inspect</button>
+            </div>
+            <pre id="docsCode" tabindex="0" aria-label="Source excerpt"></pre>
+            <details id="docsUses" open>
+              <summary><strong id="docsCallerCount"></strong><span>Examples</span></summary>
+              <ul id="docsCallers"></ul>
+            </details>
+          </section>
+          <section class="doc-page" aria-label="Documentation">
+            <div class="docs-line">
+              <svg class="doc-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H5v18h14V8zm0 0v5h5m-10 4h6m-6 4h4"/></svg><strong>SYMBOLS.md</strong>
+              <button type="button" class="doc-text-btn" id="docsCopy"><svg class="doc-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 9h10v12H10zM6 15H4V3h10v2"/></svg> Copy Markdown</button>
+            </div>
+            <div class="docs-writing">
+              <div class="doc-mode">
+                <button id="docsWrite" type="button" aria-pressed="true">Write</button>
+                <button id="docsPreview" type="button" aria-pressed="false">Preview</button>
+                <span id="docsOrigin"></span>
+              </div>
+              <div id="docsForm">
+                <label for="docsSummary">What does this symbol do?</label>
+                <textarea id="docsSummary" rows="6" maxlength="1200" placeholder="Describe its purpose and what callers need to know." aria-describedby="docsHint docsValidation"></textarea>
+                <div class="doc-guidance">
+                  <span id="docsValidation"></span>
+                  <span id="docsChars"></span>
+                </div>
+              </div>
+              <div id="docsRendered" tabindex="0" hidden></div>
+              <div id="docsHint">Saving appends a section to <strong>SYMBOLS.md</strong> and verifies the heading.</div>
+            </div>
+          </section>
+        </div>
+        <div id="docsFinished" hidden>
+          <span><svg class="doc-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4 10-10"/></svg></span>
+          <h3>Review complete</h3>
+          <p id="docsResult"></p>
+        </div>
+        <footer>
+          <span id="docsMessage" role="status"></span>
+          <div class="doc-steps">
+            <button class="btn" id="docsPrev" type="button" aria-label="Previous symbol" title="Previous symbol"><svg class="doc-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button>
+            <button class="btn" id="docsNext" type="button">Skip <svg class="doc-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
+            <button class="btn btn-primary" id="docsSave" type="button"><span id="docsSaveText">Save &amp; next</span><kbd id="docsShortcut"></kbd></button>
+          </div>
+          <button class="btn btn-primary" id="docsDone" type="button" hidden>Back to queue</button>
+        </footer>
+      </dialog>
+
+      <dialog id="claudeSolveDialog" aria-labelledby="claudeSolveTitle">
+        <header class="claude-modal-head">
+          <div>
+            <div class="verdict-pills">
+              <span class="badge badge-ok" id="claudeAuthBadge">Checking Claude CLI…</span>
+              <span class="badge badge-neutral" id="claudeBillingBadge">Subscription OAuth · $0 API key</span>
+              <span class="badge badge-accent" id="claudeProfileBadge">Adaptive Prompt</span>
+            </div>
+            <h2 id="claudeSolveTitle">Solve with Claude Code (Enterprise / Max Subscription)</h2>
+            <p class="card-sub" id="claudeAuthSub">Checking local <code>claude auth status</code>…</p>
+          </div>
+          <button type="button" class="btn" id="btnClaudeClose" aria-label="Close Solve with Claude dialog">Close</button>
+        </header>
+
+        <form
+          id="formSolveClaude"
+          class="claude-modal-body"
+          toolname="leio_form_solve_claude"
+          tooldescription="Run local Claude Code CLI on the current repository using claude.ai Enterprise/Max subscription OAuth (Fable 5.2 effort:low with automatic Sonnet 5.5 effort:high fallback) and a self-adaptive LEIO task prompt"
+        >
+          <div class="claude-controls">
+            <label class="claude-field">
+              <span>Permission Mode</span>
+              <select id="claudeModeSelect" name="mode" class="select" toolparamdescription="Execution permission mode: plan (read-only), acceptEdits (apply workspace fixes), or auto">
+                <option value="plan" selected>Plan Only (Read-Only — Safe Default)</option>
+                <option value="acceptEdits">Apply Fixes (acceptEdits in Workspace)</option>
+                <option value="auto">Autonomous (auto)</option>
+              </select>
+            </label>
+            <label class="claude-field">
+              <span>Model &amp; Effort Policy</span>
+              <select id="claudeModelSelect" name="model" class="select" toolparamdescription="Model/effort policy: auto_fable (Fable 5.2 low -> fallback Sonnet 5.5 high) or explicit model ID">
+                <option value="auto_fable" selected>Fable 5.2 (effort: low) → Fallback: Sonnet 5.5 (effort: high)</option>
+                <option value="claude-fable-5-2">Claude Fable 5.2 (effort: low)</option>
+                <option value="claude-sonnet-5-5">Claude Sonnet 5.5 (effort: high)</option>
+                <option value="claude-opus-5-5">Claude Opus 5.5 (effort: high)</option>
+                <option value="claude-haiku-5-5">Claude Haiku 5.5 (effort: low)</option>
+              </select>
+            </label>
+          </div>
+
+          <label class="claude-field">
+            <span>Self-Adaptive LEIO Task Prompt (auto-tailored to task, toolchain &amp; mode; editable)</span>
+            <textarea id="claudePromptInput" name="prompt" class="code-textarea" rows="8" spellcheck="false" toolparamdescription="Self-adaptive task prompt; leave blank to synthesize automatically from live LEIO signals"></textarea>
+          </label>
+
+          <div class="claude-run-bar">
+            <div class="verdict-actions">
+              <button type="submit" class="btn btn-primary" id="btnClaudeStart">Run with Claude</button>
+              <button type="button" class="btn" id="btnClaudeRegenPrompt" title="Re-synthesize adaptive prompt for current mode and live signals">Re-Adapt Prompt</button>
+              <button type="button" class="btn" id="btnClaudeStop" style="display:none">Stop Run</button>
+              <button type="button" class="btn" id="btnClaudeCopy" style="display:none">Copy Output</button>
+            </div>
+            <span class="mono muted" id="claudeStatusLine" role="status" aria-live="polite">Ready</span>
+          </div>
+
+          <div class="chip-row" id="claudeToolsStrip"></div>
+          <pre class="code-snippet claude-output" id="claudeOutputBox" style="display:none"></pre>
+        </form>
+
+        <footer class="claude-modal-foot">
+          <span class="muted">Runs your local <code>claude -p</code> CLI via <code>claude.ai</code> OAuth (without <code>--bare</code>, with <code>ANTHROPIC_API_KEY</code> stripped) so usage draws from your Enterprise/Max subscription seat rather than metered API billing.</span>
+        </footer>
+      </dialog>
+
+      <main class="main-content" id="mainContent" tabindex="-1">
+        <!-- ================= VIEW 1: ATTENTION & ANOMALIES ================= -->
+        <section class="view active" id="view-overview">
+          <article class="verdict-hero" id="signalTriageCard" aria-live="polite">
+            <div class="verdict-top">
+              <div class="verdict-copy">
+                <div class="verdict-pills">
+                  <span class="badge badge-neutral" id="signalStatusBadge">TRIAGING…</span>
+                  <span class="badge badge-danger" id="signalRedPill" style="display:none"><span id="signalRedCount">0</span> Red Alerts</span>
+                  <span class="badge badge-warn" id="signalWarnPill" style="display:none"><span id="signalWarnCount">0</span> Warnings</span>
+                  <span class="badge badge-ok" id="signalInstPill"><span id="signalInstCount">0</span> Next Steps</span>
+                </div>
+                <h1 class="verdict-headline" id="verdictHeadline">Analyzing repository signals…</h1>
+                <p class="verdict-sub" id="verdictSub">Checking boundary rules, uncommitted blast radius, co-edit drift, coupling anomalies, and formal coherence.</p>
+              </div>
+              <div class="verdict-actions">
+                <button type="button" class="btn btn-primary" id="btnSolveClaudeHero" title="Solve prioritized issues using your local Claude Code CLI Enterprise/Max subscription">Solve with Claude</button>
+                <button type="button" class="btn" id="btnCopySignals" title="Copy prioritized Red Alerts, Warnings & Next Steps as Markdown for a coding agent">Copy Directives</button>
+                <button type="button" class="btn" id="btnPinTopSignal" title="Pin the highest-severity issue in the top banner">Pin Top Issue</button>
+              </div>
+            </div>
+            <div class="attention-feed" id="signalFeed"></div>
+          </article>
+
+          <div class="pulse-strip" id="kpiGrid" aria-label="Repository summary metrics"></div>
+
+          <article class="card">
+            <div class="card-header">
+              <div>
+                <h2>Architecture Boundaries &amp; Module Dependencies</h2>
+                <p class="card-sub">Select a module zone to inspect files and edges, or add a forbidden dependency rule to guard architectural isolation.</p>
+              </div>
+              <div class="svg-header-tools">
+                <span class="badge badge-cyan" id="moduleCountBadge">Loading…</span>
+                <div class="svg-toolbar" data-svg-stage="moduleDagStage" role="group" aria-label="Module DAG controls">
+                  <button type="button" class="btn btn-sm" data-svg-zoom="out" title="Zoom out" aria-label="Zoom out">−</button>
+                  <button type="button" class="btn btn-sm" data-svg-zoom="reset" title="Reset zoom" aria-label="Reset zoom">100%</button>
+                  <button type="button" class="btn btn-sm" data-svg-zoom="in" title="Zoom in" aria-label="Zoom in">+</button>
+                  <button type="button" class="btn btn-sm" data-svg-export="module-dag" title="Download standalone SVG">SVG</button>
+                </div>
+              </div>
+            </div>
+            <div class="boundary-bar">
+              <div class="boundary-head">
+                <strong>Boundary Guardrails</strong>
+                <span class="badge badge-ok" id="boundaryStatusBadge">0 rules</span>
+              </div>
+              <div class="inline-form">
+                <input type="text" id="boundaryFromInput" class="input" placeholder="Forbid from module (e.g., lbc-kernel, core)" aria-label="Source module to forbid" />
+                <input type="text" id="boundaryToInput" class="input" placeholder="To module (e.g., lbc-profile, outer)" aria-label="Target module to forbid" />
+                <button type="button" class="btn" id="btnAddBoundary">Add Rule</button>
+              </div>
+              <div class="chip-row" id="boundaryRulesChips"></div>
+              <div id="boundaryViolationsBox"></div>
+            </div>
+            <div class="lang-strip" id="languageStrip"></div>
+            <div class="dag-stage" id="moduleDagStage"></div>
+            <div class="crate-inspector" id="moduleInspector">
+              <span class="muted">Select any module zone above to inspect its files, language mix, and import dependencies.</span>
+            </div>
+          </article>
+
+          <details class="card disclosure-card" id="disclosureAudit">
+            <summary class="disclosure-summary">
+              <div>
+                <h2>Workspace Doctors &amp; Dead-Code Anomalies</h2>
+                <p class="card-sub" id="auditTimingSub">Run Audit on demand for live <code>leio-code doctor all</code> and zero-caller production review</p>
+              </div>
+              <div class="svg-header-tools">
+                <span class="badge badge-neutral" id="auditBadge">READY</span>
+                <span class="badge badge-neutral" id="deadCodeCountBadge">Run Audit</span>
+              </div>
+            </summary>
+            <div class="disclosure-body">
+              <div class="doctor-list" id="doctorList">
+                <div class="muted">Audit runs on demand (or via WebMCP <code>leio_run_audit</code>) so large repos stay instant.</div>
+              </div>
+              <div class="sub-divider"></div>
+              <div class="card-header compact">
+                <h3>Dead-Code Review Queue</h3>
+                <label class="toggle-inline">
+                  <input type="checkbox" id="toggleAllDeadCode" />
+                  <span>Include expected test/FFI/CLI entrypoints</span>
+                </label>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Symbol</th>
+                      <th>Module</th>
+                      <th>Location</th>
+                      <th>Role</th>
+                      <th>Why Flagged</th>
+                    </tr>
+                  </thead>
+                  <tbody id="deadCodeBody">
+                    <tr><td colspan="5" class="muted">Click <strong>Audit</strong> in the top bar (or invoke <code>leio_run_audit</code>) to scan for dead-code anomalies.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </details>
+
+          <details class="card disclosure-card" id="disclosureHotspots">
+            <summary class="disclosure-summary">
+              <div>
+                <h2>Top Architectural Hotspots (Fan-In &amp; Fan-Out)</h2>
+                <p class="card-sub">Highest-impact primitives and complexity centers — click any symbol to trace its call graph</p>
+              </div>
+              <span class="badge badge-accent">Top 5 each</span>
+            </summary>
+            <div class="disclosure-body">
+              <div class="bento-2col equal">
+                <div>
+                  <h3>Most Called · Core Primitives</h3>
+                  <div class="hotspot-list" id="fanInList"></div>
+                </div>
+                <div>
+                  <h3>Most Callees · Complexity Centers</h3>
+                  <div class="hotspot-list" id="fanOutList"></div>
+                </div>
+              </div>
+            </div>
+          </details>
+
+          <details class="card disclosure-card" id="disclosureArtifacts">
+            <summary class="disclosure-summary">
+              <div>
+                <h2>Exported <code>.leio-code</code> Artifacts</h2>
+                <p class="card-sub">Underlying index, code-graph, FCA lattice, Arrow nodes, and formal RDF store health</p>
+              </div>
+              <span class="badge badge-ok" id="artifactSummaryBadge">Checking…</span>
+            </summary>
+            <div class="disclosure-body">
+              <div class="checklist" id="artifactChecklist"></div>
+            </div>
+          </details>
+        </section>
+
+        <!-- ================= VIEW 1B: DIFF RADAR & CO-EDIT BLAST RADIUS ================= -->
+        <section class="view" id="view-diff">
+          <div class="kpi-grid compact-kpis" id="diffKpiGrid"></div>
+
+          <article class="card">
+            <div class="card-header">
+              <div>
+                <h2>Dirty-Tree Blast Radius &amp; Missing Co-Edit Radar</h2>
+                <p class="card-sub">Live <code>git status --porcelain</code> crossed with code-graph importers and historical <code>.leio-code/playbook.json</code> co-edits</p>
+              </div>
+              <div class="chip-row">
+                <button class="btn" id="btnRefreshDiff">Refresh Diff</button>
+                <button class="btn btn-primary" id="btnCopyDiffContext">Copy Agent Context</button>
+              </div>
+            </div>
+              <div class="bento-2col equal">
+                <div>
+                  <h3>Modified / Uncommitted Files</h3>
+                  <div class="flow-list" id="diffModifiedList"></div>
+                </div>
+                <div>
+                  <h3>Missing Historical Co-Edit Partners</h3>
+                  <div class="flow-list" id="diffCoeditsList"></div>
+                </div>
+              </div>
+            </article>
+
+            <div class="bento-2col equal">
+              <article class="card">
+                <div class="card-header compact">
+                  <h2>1-Hop &amp; 2-Hop Importers (Blast Radius)</h2>
+                  <span class="mono muted" id="diffImportersCount">0</span>
+                </div>
+                <div class="flow-list" id="diffImportersList"></div>
+              </article>
+
+              <article class="card">
+                <div class="card-header compact">
+                  <h2>Recommended Tests &amp; Agent Context</h2>
+                  <span class="badge badge-ok" id="diffTestsCount">0 tests</span>
+                </div>
+                <div class="tag-cloud" id="diffTestsList"></div>
+                <details class="sub-disclosure">
+                  <summary>Preview bounded Markdown agent context</summary>
+                  <pre class="code-snippet" id="diffContextPreview"></pre>
+                </details>
+              </article>
+            </div>
+        </section>
+
+        <!-- ================= VIEW 2: CALL GRAPH EXPLORER ================= -->
+        <section class="view" id="view-graph">
+          <div class="split-layout">
+            <aside class="card sidebar-panel">
+              <div class="card-header compact">
+                <h2>Symbols</h2>
+                <span class="mono muted" id="symbolTotalLabel">0</span>
+              </div>
+              <form
+                id="formSymbolSearch"
+                class="filter-stack"
+                toolname="leio_form_search_symbols"
+                tooldescription="Search and filter indexed repository symbols by substring, module zone, language, and fan-in/fan-out sort order"
+                toolautosubmit
+              >
+                <input
+                  type="search"
+                  id="symbolSearch"
+                  name="q"
+                  class="input"
+                  placeholder="Filter symbol, file, module…"
+                  toolparamdescription="Optional case-insensitive substring matched against symbol name, file path, or module"
+                />
+                <div class="filter-row">
+                  <select id="symbolModuleFilter" name="module" class="select" toolparamdescription="Optional module/zone filter">
+                    <option value="">All modules</option>
+                  </select>
+                  <select id="symbolLangFilter" name="language" class="select" toolparamdescription="Optional language filter (python, rust, typescript, etc.)">
+                    <option value="">All languages</option>
+                  </select>
+                </div>
+                <select id="symbolSort" name="sort" class="select" toolparamdescription="Sort order: fan_in, fan_out, or name">
+                  <option value="fan_in">Sort: Fan-in (most called)</option>
+                  <option value="fan_out">Sort: Fan-out (most callees)</option>
+                  <option value="name">Sort: Name</option>
+                </select>
+                <button type="submit" class="sr-only">Filter Symbols</button>
+                <div class="spotlight-chips" id="spotlightChips"></div>
+              </form>
+              <div class="flow-list" id="symbolList"></div>
+            </aside>
+
+            <div class="detail-column">
+              <article class="card">
+                <div class="card-header compact">
+                  <div>
+                    <h2>Multi-Hop Call Path Finder (<code>A ──▶ B</code>)</h2>
+                    <p class="card-sub">Instant in-memory BFS shortest path across all resolved calls — click any hop to inspect source</p>
+                  </div>
+                  <span class="mono muted" id="pathFinderMeta">Ready</span>
+                </div>
+                <form
+                  id="formPathFinder"
+                  class="inline-form"
+                  toolname="leio_form_find_path"
+                  tooldescription="Find the shortest multi-hop call path between a source symbol and a target symbol in the repository call graph"
+                  toolautosubmit
+                >
+                  <input
+                    type="text"
+                    id="pathFromInput"
+                    name="from"
+                    required
+                    list="symbolSuggestions"
+                    class="input"
+                    placeholder="From symbol (e.g., verify_decl, main)…"
+                    toolparamdescription="Source symbol name, qualified name, or LEIO URN"
+                  />
+                  <button type="button" class="btn btn-icon" id="btnSwapPath" title="Swap From and To symbols" aria-label="Swap From and To symbols">⇄</button>
+                  <input
+                    type="text"
+                    id="pathToInput"
+                    name="to"
+                    required
+                    list="symbolSuggestions"
+                    class="input"
+                    placeholder="To symbol (e.g., expr_kind, whnf_impl)…"
+                    toolparamdescription="Target symbol name, qualified name, or LEIO URN"
+                  />
+                  <button type="submit" class="btn btn-primary" id="btnFindPath">Trace Path</button>
+                </form>
+                <datalist id="symbolSuggestions"></datalist>
+                <div class="bridge-box" id="pathResultBox">
+                  <span class="muted">Enter two symbol names above and click <strong>Trace Path</strong> to find the shortest multi-hop call chain.</span>
+                </div>
+              </article>
+
+              <article class="card">
+                <div class="card-header">
+                  <div>
+                    <h2 id="graphSymbolTitle">Select a symbol</h2>
+                    <p class="card-sub" id="graphSymbolMeta">Click any caller or callee node in the SVG to walk the call graph</p>
+                  </div>
+                  <div class="svg-header-tools">
+                    <div class="chip-row" id="graphSymbolBadges"></div>
+                    <div class="svg-toolbar" data-svg-stage="callGraphStage" role="group" aria-label="Call graph controls">
+                      <button type="button" class="btn btn-sm" data-svg-zoom="out" title="Zoom out" aria-label="Zoom out">−</button>
+                      <button type="button" class="btn btn-sm" data-svg-zoom="reset" title="Reset zoom" aria-label="Reset zoom">100%</button>
+                      <button type="button" class="btn btn-sm" data-svg-zoom="in" title="Zoom in" aria-label="Zoom in">+</button>
+                      <button type="button" class="btn btn-sm" data-svg-export="call-graph" title="Download standalone SVG">SVG</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="callgraph-stage" id="callGraphStage"></div>
+              </article>
+
+              <div class="bento-2col equal">
+                <article class="card">
+                  <div class="card-header compact">
+                    <h2>Live Source Window</h2>
+                    <div class="svg-header-tools">
+                      <span class="mono muted" id="sourceLocationLabel"></span>
+                      <button type="button" class="btn btn-sm" id="btnCopySource" title="Copy visible source snippet">Copy</button>
+                    </div>
+                  </div>
+                  <pre class="code-viewer" id="sourceViewer"></pre>
+                </article>
+
+                <article class="card">
+                  <div class="card-header compact">
+                    <h2>Callsites &amp; FCA Anchor</h2>
+                    <span class="mono muted" id="callsitesCountLabel"></span>
+                  </div>
+                  <div id="symbolFcaBridge" class="bridge-box"></div>
+                  <div class="flow-list" id="callsitesList"></div>
+                </article>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================= VIEW 2B: FACETS & LINEAGE ================= -->
+        <section class="view" id="view-facets">
+          <div class="kpi-grid compact-kpis" id="facetsKpiGrid"></div>
+
+          <article class="card">
+            <div class="card-header compact">
+              <div>
+                <h2>Operational Facet Lineage · Env Vars, HTTP Routes, Redis Keys &amp; Cartridges</h2>
+                <p class="card-sub">Extracted from <code>.leio-code/index.json</code> — click any location to preview live source</p>
+              </div>
+              <input type="search" id="facetSearchInput" class="input" style="max-width:300px" placeholder="Filter env vars, routes, keys…" />
+            </div>
+
+            <div class="bento-2col equal">
+              <div>
+                <h3>Environment Variables</h3>
+                <div class="flow-list" id="facetEnvList"></div>
+              </div>
+              <div>
+                <h3>HTTP API Routes</h3>
+                <div class="flow-list" id="facetRouteList"></div>
+              </div>
+            </div>
+
+            <div class="bento-2col equal" style="margin-top:8px">
+              <div>
+                <h3>Redis Keys &amp; Cartridges</h3>
+                <div class="flow-list" id="facetRedisCartList"></div>
+              </div>
+              <div>
+                <h3>Live Facet Source Preview <span class="mono muted" id="facetSourceLabel"></span></h3>
+                <pre class="code-viewer" id="facetSourceViewer"><div class="muted" style="padding:12px">Click any env var, route, or Redis key occurrence to inspect its source line.</div></pre>
+              </div>
+            </div>
+          </article>
+        </section>
+
+        <!-- ================= VIEW 3: FCA CONCEPT LATTICE ================= -->
+        <section class="view" id="view-fca">
+          <div class="kpi-grid compact-kpis" id="fcaKpiGrid"></div>
+
+          <div class="fca-insights">
+            <article class="card docs-queue">
+              <div class="doc-queue-header">
+                <div>
+                  <h2>Undocumented Hotspots <span class="badge badge-warn" id="fcaUndocBadge">…</span></h2>
+                  <p class="card-sub">Symbols with 3+ callers and no matching wiki heading.</p>
+                </div>
+                <button type="button" class="btn btn-primary" id="docsStart" disabled><svg class="doc-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m16 4 4 4M4 20l4-1L21 6l-3-3L5 16z"/></svg> <span id="docsStartText">Start review</span></button>
+              </div>
+              <div class="doc-toolbar">
+                <label class="doc-find"><svg class="doc-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Zm-2 5 6 6"/></svg><input id="docsFilter" type="search" placeholder="Filter by symbol, module or path" aria-label="Filter undocumented symbols" autocomplete="off"></label>
+                <input type="file" id="docsFile" hidden accept=".md,text/markdown" />
+                <button type="button" id="docsImport" class="btn" title="Review sections from a SYMBOLS.md file" disabled><svg class="doc-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M4 14v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/></svg> Load drafts</button>
+              </div>
+              <div id="docsBookmark" hidden>
+                <div><strong id="docsResumeTitle"></strong><span id="docsResumeMeta"></span></div>
+                <button class="btn" type="button" id="docsResume">Resume</button>
+                <button class="doc-icon-btn" type="button" id="docsDismiss" title="Dismiss reminder" aria-label="Dismiss reminder">
+                  <svg class="doc-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+                </button>
+              </div>
+              <div class="scroll-list" id="fcaUndocList" aria-label="Undocumented symbols"></div>
+              <div class="doc-queue-footer">
+                <span id="docsStatus" role="status"></span>
+                <button type="button" class="doc-text-btn" id="docsCheck"><svg class="doc-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 1 0-2 8m2-14v6h-6"/></svg> Recheck wiki</button>
+              </div>
+            </article>
+
+            <div class="fca-related">
+              <article class="card">
+                <div class="card-header compact">
+                  <h2>Tangled Files</h2>
+                  <span class="badge badge-accent" id="fcaTangledBadge">0</span>
+                </div>
+                <p class="card-sub">Ranked by intent breadth and fan-out.</p>
+                <div class="flow-list" id="fcaTangledList"></div>
+              </article>
+
+              <article class="card">
+                <div class="card-header compact">
+                  <h2>Cross-Module Twins</h2>
+                  <span class="badge badge-cyan" id="fcaTwinsBadge">0</span>
+                </div>
+                <p class="card-sub">Files that share a structural concept.</p>
+                <div class="flow-list" id="fcaTwinsList"></div>
+              </article>
+            </div>
+          </div>
+
+          <div class="split-layout">
+            <aside class="card sidebar-panel">
+              <div class="card-header compact">
+                <h2>FCA Concepts</h2>
+                <span class="mono muted" id="fcaTotalLabel">0</span>
+              </div>
+              <form
+                id="formFcaSearch"
+                class="filter-stack"
+                toolname="leio_form_search_fca"
+                tooldescription="Search and filter Formal Concept Analysis (FCA) concepts in the repository lattice by keyword and family"
+                toolautosubmit
+              >
+                <input
+                  type="search"
+                  id="fcaSearch"
+                  name="q"
+                  class="input"
+                  placeholder="Search concept, intent, topic…"
+                  toolparamdescription="Optional search string matched against concept ID, label, and intent attributes"
+                />
+                <select id="fcaFamilyFilter" name="family" class="select" toolparamdescription="Optional FCA concept family filter">
+                  <option value="">All families</option>
+                </select>
+                <button type="submit" class="sr-only">Filter FCA Concepts</button>
+              </form>
+              <div class="flow-list" id="fcaConceptList"></div>
+            </aside>
+
+            <div class="detail-column">
+              <article class="card">
+                <div class="card-header">
+                  <div>
+                    <h2 id="fcaConceptTitle">FCA Local Hasse Sub-Lattice</h2>
+                    <p class="card-sub" id="fcaConceptSub">Parents (more general) → Selected Concept → Children (more specific). Click any node to step.</p>
+                  </div>
+                  <div class="svg-header-tools">
+                    <span class="badge badge-accent" id="fcaConceptFamilyBadge"></span>
+                    <div class="svg-toolbar" data-svg-stage="fcaLatticeStage" role="group" aria-label="FCA lattice controls">
+                      <button type="button" class="btn btn-sm" data-svg-zoom="out" title="Zoom out" aria-label="Zoom out">−</button>
+                      <button type="button" class="btn btn-sm" data-svg-zoom="reset" title="Reset zoom" aria-label="Reset zoom">100%</button>
+                      <button type="button" class="btn btn-sm" data-svg-zoom="in" title="Zoom in" aria-label="Zoom in">+</button>
+                      <button type="button" class="btn btn-sm" data-svg-export="fca-lattice" title="Download standalone SVG">SVG</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="lattice-stage" id="fcaLatticeStage"></div>
+              </article>
+
+              <div class="bento-2col equal">
+                <article class="card">
+                  <div class="card-header compact">
+                    <h2>Intent Attributes</h2>
+                    <span class="mono muted" id="fcaIntentCount"></span>
+                  </div>
+                  <div class="tag-cloud" id="fcaIntentTags"></div>
+
+                  <div class="sub-divider"></div>
+                  <div class="card-header compact">
+                    <h2>Structural Peers (Shared Parent)</h2>
+                    <span class="mono muted" id="fcaPeersCount"></span>
+                  </div>
+                  <div class="flow-list" id="fcaPeersList"></div>
+                </article>
+
+                <article class="card">
+                  <div class="card-header compact">
+                    <h2>Member Objects</h2>
+                    <span class="mono muted" id="fcaMembersCount"></span>
+                  </div>
+                  <div class="flow-list" id="fcaMembersList"></div>
+                </article>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================= VIEW 4: PROOF · EXPLAIN, SPARQL & KB ================= -->
+        <section class="view" id="view-knowledge">
+          <div class="bento-2col equal">
+            <article class="card">
+              <div class="card-header">
+                <div>
+                  <h2>Fail-Closed <code>knowledge explain</code> Gate</h2>
+                  <p class="card-sub">Answers only via SPARQL bindings + lattice trail; refuses explicitly when ungrounded.</p>
+                </div>
+              </div>
+              <form
+                id="formExplain"
+                class="inline-form"
+                toolname="leio_form_knowledge_explain"
+                tooldescription="Run fail-closed SPARQL-grounded explanation for a heading, concept, or claim in this repository"
+                toolautosubmit
+              >
+                <input
+                  type="text"
+                  id="explainInput"
+                  name="needle"
+                  required
+                  class="input"
+                  value="Architecture"
+                  placeholder="Enter concept, heading, or claim…"
+                  toolparamdescription="Concept, heading, or claim to ground via SPARQL or refuse if ungrounded"
+                />
+                <button type="submit" class="btn btn-primary" id="btnRunExplain">Explain</button>
+              </form>
+              <div class="explain-output" id="explainOutput">
+                <span class="muted">Run a query above to inspect grounded SPARQL proof or fail-closed refusal.</span>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <div>
+                  <h2>Pure-Arrow KB Search</h2>
+                  <p class="card-sub">Live offline query against matched Pure-Arrow KBs via <code>leio-code kb query</code>.</p>
+                </div>
+              </div>
+              <form
+                id="formKbQuery"
+                class="inline-form"
+                toolname="leio_form_query_kb"
+                tooldescription="Query an offline Pure-Arrow knowledge base associated with this repository"
+                toolautosubmit
+              >
+                <select id="kbSelect" name="kb" class="select" style="max-width:210px" toolparamdescription="Pure-Arrow KB name"></select>
+                <input
+                  type="text"
+                  id="kbInput"
+                  name="q"
+                  required
+                  class="input"
+                  value="formal-context lattice"
+                  placeholder="Search Arrow KB…"
+                  toolparamdescription="Search query keywords for the Pure-Arrow KB"
+                />
+                <button type="submit" class="btn btn-primary" id="btnRunKb">Query KB</button>
+              </form>
+              <div class="flow-list" id="kbResults"></div>
+            </article>
+          </div>
+
+          <article class="card">
+            <form
+              id="formSparql"
+              class="form-column"
+              toolname="leio_form_run_sparql"
+              tooldescription="Execute a read-only SPARQL SELECT query over the repository formal RDF knowledge graph (knowledge-v1/formal.nq)"
+              toolautosubmit
+            >
+              <div class="card-header">
+                <div>
+                  <h2>Live SPARQL Playground · <code>knowledge-v1/formal.nq</code></h2>
+                  <p class="card-sub">Runs in-process against the warm Oxigraph formal triple store.</p>
+                </div>
+                <button type="submit" class="btn btn-primary" id="btnRunSparql">Run SPARQL</button>
+              </div>
+              <div class="spotlight-chips" id="sparqlPresets"></div>
+              <textarea
+                id="sparqlInput"
+                name="query"
+                required
+                class="code-textarea"
+                rows="4"
+                spellcheck="false"
+                toolparamdescription="Valid SPARQL SELECT query string executed against knowledge-v1/formal.nq"
+              >SELECT ?f ?p ?o WHERE { ?f ?p ?o . FILTER(CONTAINS(STR(?f), 'functor')) } LIMIT 25</textarea>
+            </form>
+            <div class="result-meta" id="sparqlMeta"></div>
+            <div class="table-wrap" id="sparqlResultBox"></div>
+          </article>
+
+          <details class="card disclosure-card">
+            <summary class="disclosure-summary">
+              <div>
+                <h2>Formal Predicate Distribution &amp; Wiki Heading Alignment</h2>
+                <p class="card-sub" id="predicateSub">Observed predicates in <code>formal.nq</code> and <code>wiki_heading_to_lattice</code> functor sample</p>
+              </div>
+              <div class="svg-header-tools">
+                <span class="badge badge-neutral" id="formalTriplesBadge">0 triples</span>
+                <span class="badge badge-ok" id="headingFunctorBadge">1.000</span>
+              </div>
+            </summary>
+            <div class="disclosure-body">
+              <div class="hotspot-list" id="predicateList"></div>
+              <div class="sub-divider"></div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Section</th>
+                      <th>Heading</th>
+                      <th>Target FCA Concept</th>
+                    </tr>
+                  </thead>
+                  <tbody id="headingAlignmentBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </details>
+        </section>
+
+        <!-- ================= VIEW 5: AGENT / WEBMCP ================= -->
+        <section class="view" id="view-webmcp">
+          <div class="pulse-strip" id="webmcpKpiGrid"></div>
+
+          <article class="card">
+            <div class="card-header">
+              <div>
+                <h2>AI Agent Signal Protocol &amp; WebMCP Playbook</h2>
+                <p class="card-sub">
+                  Exposed via <code>leio_agent_guide</code>, <code>leio_triage_signals</code>, <code>/.well-known/webmcp.json</code>, and <code>/llms.txt</code>.
+                </p>
+              </div>
+              <div class="svg-header-tools">
+                <button type="button" class="btn btn-primary" id="btnCopyAgentPrompt" title="Copy repo-tailored AI Agent WebMCP Playbook (/llms.txt) to paste into any agent">Copy Agent Prompt</button>
+                <a class="btn" href="/llms.txt" target="_blank" rel="noopener">/llms.txt</a>
+                <a class="btn" href="/llm.txt" target="_blank" rel="noopener">/llm.txt</a>
+                <a class="btn" href="/llms-full.txt" target="_blank" rel="noopener">/llms-full.txt</a>
+                <a class="btn" href="/.well-known/webmcp.json" target="_blank" rel="noopener">/.well-known/webmcp.json</a>
+              </div>
+            </div>
+
+            <div class="signal-protocol-strip" id="playbookSignalProtocol"></div>
+
+            <details class="sub-disclosure">
+              <summary>Multi-Tool Workflows &amp; Tool Selection Decision Matrix</summary>
+              <div class="disclosure-body">
+                <div class="workflow-grid" id="playbookWorkflows"></div>
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>Agent Intent</th>
+                        <th>Call This Tool</th>
+                        <th>Follow-Up Chain</th>
+                      </tr>
+                    </thead>
+                    <tbody id="playbookMatrixBody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </details>
+
+            <details class="sub-disclosure">
+              <summary>Golden Rules, Imperative vs. Declarative &amp; Anti-Patterns</summary>
+              <div class="disclosure-body">
+                <div class="bento-2col equal">
+                  <div class="playbook-box">
+                    <h3>Golden Rules</h3>
+                    <ol class="playbook-list" id="playbookGoldenRules"></ol>
+                  </div>
+                  <div class="playbook-box">
+                    <h3>Transport &amp; Anti-Patterns</h3>
+                    <div class="bridge-box" id="playbookTransportNote" style="margin-bottom:10px"></div>
+                    <ul class="playbook-list anti" id="playbookAntiPatterns"></ul>
+                  </div>
+                </div>
+              </div>
+            </details>
+          </article>
+
+          <div class="split-layout">
+            <aside class="card">
+              <div class="card-header compact">
+                <h2>WebMCP Tools</h2>
+                <span class="mono muted" id="webmcpToolCountLabel">0</span>
+              </div>
+              <div class="flow-list" id="webmcpToolList"></div>
+            </aside>
+
+            <div class="detail-column">
+              <article class="card">
+                <div class="card-header">
+                  <div>
+                    <h2 id="webmcpSelectedTitle">Select a WebMCP Tool</h2>
+                    <p class="card-sub" id="webmcpSelectedDesc">Inspect JSON Schema &amp; invoke live in-page</p>
+                  </div>
+                  <div class="chip-row" id="webmcpSelectedBadges"></div>
+                </div>
+
+                <div class="bento-2col equal">
+                  <div>
+                    <h3><code>inputSchema</code> &amp; <code>annotations</code></h3>
+                    <pre class="code-snippet" id="webmcpSchemaView"></pre>
+                  </div>
+                  <div>
+                    <h3>Interactive Tool Invoker (JSON Arguments)</h3>
+                    <textarea id="webmcpArgsInput" class="code-textarea" rows="6" spellcheck="false">{}</textarea>
+                    <div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;gap:8px">
+                      <span class="mono muted" id="webmcpInvokeMeta">Ready</span>
+                      <button class="btn btn-primary" id="btnWebmcpInvoke">Invoke Tool</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <h3>Serialized WebMCP Tool Result</h3>
+                  <pre class="code-snippet" id="webmcpResultView">Invoke a tool to inspect its structured output + MCP content blocks.</pre>
+                </div>
+              </article>
+
+              <details class="card disclosure-card">
+                <summary class="disclosure-summary">
+                  <div>
+                    <h2>Declarative HTML Forms &amp; Live Event Log</h2>
+                    <p class="card-sub">7 <code>&lt;form toolname&gt;</code> surfaces and real-time <code>toolactivated</code> / invocation log</p>
+                  </div>
+                  <span class="badge badge-cyan" id="webmcpDeclBadge">7 forms</span>
+                </summary>
+                <div class="disclosure-body">
+                  <div class="bento-2col equal">
+                    <div>
+                      <h3>Declarative Form Tools</h3>
+                      <div class="flow-list" id="webmcpDeclList"></div>
+                    </div>
+                    <div>
+                      <h3>Live Activity Log</h3>
+                      <div class="flow-list" id="webmcpActivityLog"></div>
+                    </div>
+                  </div>
+                </div>
+              </details>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Command Palette (Cmd+K / Ctrl+K) -->
+    <div class="cmd-backdrop" id="cmdBackdrop" style="display:none" role="dialog" aria-modal="true" aria-label="Command Palette">
+      <div class="cmd-modal">
+        <div class="cmd-input-row">
+          <input type="search" id="cmdInput" class="cmd-input" placeholder="Jump to symbol, FCA concept, tab, or action… (↑↓ Enter · Esc)" autocomplete="off" />
+          <kbd>ESC</kbd>
+        </div>
+        <div class="cmd-results" id="cmdResults"></div>
+        <div class="cmd-footer">
+          <span><kbd>1</kbd>–<kbd>7</kbd> switch tabs</span>
+          <span><kbd>⌘K</kbd> command palette</span>
+          <span><kbd>Esc</kbd> close</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Non-intrusive Toast Stack -->
+    <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+    <script src="/app.js" type="module"></script>
+  </body>
+</html>

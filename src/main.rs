@@ -380,6 +380,39 @@ enum Command {
         #[command(subcommand)]
         action: PlaybookCommand,
     },
+    /// Launch the built-in LEIO Code Observatory + 100% WebMCP web app for this repository
+    Ui {
+        /// Bind host address
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Bind TCP port (use 0 for an ephemeral port)
+        #[arg(long, default_value_t = 8742)]
+        port: u16,
+        /// Additional repository roots to expose in the topbar Multi-Repo Switcher (repeatable)
+        #[arg(long = "extra-repo", value_name = "PATH")]
+        extra_repos: Vec<PathBuf>,
+        /// Automatically open the Observatory URL in the default browser
+        #[arg(long)]
+        open: bool,
+    },
+    /// Classify all LEIO repository signals into RED ALERTS, WARNING FLAGS, and CLEAR INSTRUCTIONS
+    Signals {
+        /// Filter by severity tier: all, red, warning, instruction
+        #[arg(long, default_value = "all")]
+        severity: String,
+        /// Optional category filter (boundary, diff_blast_radius, co_edit, fca_coupling, docs_gap, doctor, coherence, artifacts)
+        #[arg(long)]
+        category: Option<String>,
+        /// Run live workspace doctors + dead-code triage in-process before classifying
+        #[arg(long)]
+        with_audit: bool,
+        /// Output only the copy-ready Markdown agent directives
+        #[arg(long)]
+        directives: bool,
+        /// Exit non-zero when signals reach threshold: none, red, warning
+        #[arg(long, default_value = "none")]
+        fail_on: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1825,6 +1858,44 @@ fn main() -> Result<()> {
                 }
             };
             print_and_maybe_fail(&envelope, cli.json, false)?;
+        }
+        Command::Ui {
+            host,
+            port,
+            extra_repos,
+            open,
+        } => {
+            let mut resolved_extras = Vec::new();
+            for er in extra_repos {
+                resolved_extras.push(canonical_repo(&er)?);
+            }
+            leio_code::ui::run_ui_server(leio_code::ui::UiOptions {
+                repo_root: repo,
+                extra_repos: resolved_extras,
+                host,
+                port,
+                open_browser: open,
+            })?;
+        }
+        Command::Signals {
+            severity,
+            category,
+            with_audit,
+            directives,
+            fail_on,
+        } => {
+            let should_fail = leio_code::ui::run_signals_cli(leio_code::ui::SignalsCliOptions {
+                repo_root: repo,
+                severity,
+                category,
+                with_audit,
+                directives_only: directives,
+                json: cli.json,
+                fail_on,
+            })?;
+            if should_fail {
+                std::process::exit(2);
+            }
         }
     }
 
