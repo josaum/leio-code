@@ -204,7 +204,7 @@
           </div>
 
           <div class="chip-row" id="claudeToolsStrip"></div>
-          <pre class="code-snippet claude-output" id="claudeOutputBox" style="display:none"></pre>
+          <div class="claude-output-md" id="claudeOutputBox" style="display:none"></div>
         </form>
 
         <footer class="claude-modal-foot">
@@ -218,17 +218,19 @@
           <article class="verdict-hero" id="signalTriageCard" aria-live="polite">
             <div class="verdict-top">
               <div class="verdict-copy">
-                <div class="verdict-pills">
+                <div class="verdict-pills" role="group" aria-label="Filter issues by severity">
                   <span class="badge badge-neutral" id="signalStatusBadge">TRIAGING…</span>
-                  <span class="badge badge-danger" id="signalRedPill" style="display:none"><span id="signalRedCount">0</span> Red Alerts</span>
-                  <span class="badge badge-warn" id="signalWarnPill" style="display:none"><span id="signalWarnCount">0</span> Warnings</span>
-                  <span class="badge badge-ok" id="signalInstPill"><span id="signalInstCount">0</span> Next Steps</span>
+                  <button type="button" class="badge badge-neutral filter-pill" id="signalAllPill" data-signal-filter="all" aria-pressed="true">All</button>
+                  <button type="button" class="badge badge-danger filter-pill" id="signalRedPill" data-signal-filter="red_alert" aria-pressed="false" style="display:none"><span id="signalRedCount">0</span> Red Alerts</button>
+                  <button type="button" class="badge badge-warn filter-pill" id="signalWarnPill" data-signal-filter="warning" aria-pressed="false" style="display:none"><span id="signalWarnCount">0</span> Warnings</button>
+                  <button type="button" class="badge badge-ok filter-pill" id="signalInstPill" data-signal-filter="instruction" aria-pressed="false"><span id="signalInstCount">0</span> Next Steps</button>
                 </div>
                 <h1 class="verdict-headline" id="verdictHeadline">Analyzing repository signals…</h1>
                 <p class="verdict-sub" id="verdictSub">Checking boundary rules, uncommitted blast radius, co-edit drift, coupling anomalies, and formal coherence.</p>
               </div>
               <div class="verdict-actions">
                 <button type="button" class="btn btn-primary" id="btnSolveClaudeHero" title="Solve prioritized issues using your local Claude Code CLI Enterprise/Max subscription">Solve with Claude</button>
+                <button type="button" class="btn" id="btnRefreshSignals" title="Re-triage all live repository signals now">Re-Check</button>
                 <button type="button" class="btn" id="btnCopySignals" title="Copy prioritized Red Alerts, Warnings & Next Steps as Markdown for a coding agent">Copy Directives</button>
                 <button type="button" class="btn" id="btnPinTopSignal" title="Pin the highest-severity issue in the top banner">Pin Top Issue</button>
               </div>

@@ -14,7 +14,7 @@ mod hotspots;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1680,7 +1680,15 @@ impl ObservatoryStore {
                 .fca_insights
                 .get("undocumented_hotspots")
                 .and_then(Value::as_array)
-                .and_then(|a| a.first())
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|u| {
+                            let p = u.get("path").and_then(Value::as_str).unwrap_or("");
+                            let qn = u.get("qual_name").and_then(Value::as_str).unwrap_or("");
+                            !is_hotspot_noise(p, qn)
+                        })
+                        .or_else(|| arr.first())
+                })
         {
             let qn = top_u.get("qual_name").and_then(Value::as_str).unwrap_or("");
             let sid = top_u.get("id").and_then(Value::as_str).unwrap_or(qn);
@@ -4018,7 +4026,10 @@ fn build_indices(d: &mut StoreData) {
         .symbol_rows
         .iter()
         .filter(|r| {
-            !(r.module == "tests" || r.path.contains("/tests/") || r.name.starts_with("test_"))
+            !(r.module == "tests"
+                || r.path.contains("/tests/")
+                || r.name.starts_with("test_")
+                || is_hotspot_noise(&r.path, &r.qual_name))
         })
         .collect();
     let mut pool: Vec<&SymbolRow> = if non_test.len() >= 12 {
@@ -5111,17 +5122,36 @@ pub fn run_signals_cli(opts: SignalsCliOptions) -> Result<bool> {
             .get("timing_ms")
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
+        let use_color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+        let (c_reset, c_bold, c_dim, c_red, c_amber, c_green, c_cyan) = if use_color {
+            (
+                "\x1b[0m",
+                "\x1b[1m",
+                "\x1b[2m",
+                "\x1b[1;31m",
+                "\x1b[1;33m",
+                "\x1b[1;32m",
+                "\x1b[36m",
+            )
+        } else {
+            ("", "", "", "", "", "", "")
+        };
+        let status_color = match status {
+            "RED_ALERT" => c_red,
+            "WARNING" => c_amber,
+            _ => c_green,
+        };
         println!(
-            "LEIO Signal Triage · {repo_name} [{status}] ({} red alert(s), {} warning(s), {} instruction(s) · {timing:.1} ms)",
+            "{c_bold}LEIO Signal Triage · {repo_name}{c_reset} {status_color}[{status}]{c_reset} {c_dim}({} red alert(s), {} warning(s), {} instruction(s) · {timing:.1} ms){c_reset}",
             reds.len(),
             warns.len(),
             insts.len()
         );
-        let print_group = |heading: &str, items: &[Value]| {
+        let print_group = |heading: &str, color: &str, items: &[Value]| {
             if items.is_empty() {
                 return;
             }
-            println!("\n{heading} ({})", items.len());
+            println!("\n{color}{heading} ({}){c_reset}", items.len());
             for (idx, item) in items.iter().enumerate() {
                 let cat = item
                     .get("category")
@@ -5133,18 +5163,21 @@ pub fn run_signals_cli(opts: SignalsCliOptions) -> Result<bool> {
                     .get("agent_instruction")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                println!("  {}. [{cat}] {title}", idx + 1);
+                println!(
+                    "  {c_bold}{}. {c_cyan}[{cat}]{c_reset} {c_bold}{title}{c_reset}",
+                    idx + 1
+                );
                 if !ev.is_empty() {
-                    println!("     Evidence:  {ev}");
+                    println!("     {c_dim}Evidence:  {ev}{c_reset}");
                 }
                 if !dir.is_empty() {
                     println!("     Directive: {dir}");
                 }
             }
         };
-        print_group("RED ALERTS (STOP / BLOCK)", &reds);
-        print_group("WARNING FLAGS (VERIFY BEFORE SHIPPING)", &warns);
-        print_group("CLEAR INSTRUCTIONS (ORDERED NEXT STEPS)", &insts);
+        print_group("RED ALERTS (STOP / BLOCK)", c_red, &reds);
+        print_group("WARNING FLAGS (VERIFY BEFORE SHIPPING)", c_amber, &warns);
+        print_group("CLEAR INSTRUCTIONS (ORDERED NEXT STEPS)", c_green, &insts);
         if reds.is_empty() && warns.is_empty() && insts.is_empty() {
             println!("\nNo signals matched the active filter.");
         }
@@ -5186,6 +5219,68 @@ pub fn run_ui_server(opts: UiOptions) -> Result<()> {
         });
     }
     Ok(())
+}
+
+fn is_hotspot_noise(path: &str, qual_name: &str) -> bool {
+    let low_path = path.to_ascii_lowercase();
+    if low_path.starts_with("evidence/")
+        || low_path.contains("/evidence/")
+        || low_path.starts_with("vendor/")
+        || low_path.contains("/vendor/")
+        || low_path.starts_with("fixtures/")
+        || low_path.contains("/fixtures/")
+        || low_path.contains("node_modules/")
+    {
+        return true;
+    }
+    let bare = qual_name
+        .rsplit("::")
+        .next()
+        .unwrap_or(qual_name)
+        .rsplit('.')
+        .next()
+        .unwrap_or(qual_name);
+    matches!(
+        bare,
+        "str"
+            | "bool"
+            | "int"
+            | "float"
+            | "list"
+            | "dict"
+            | "set"
+            | "len"
+            | "get"
+            | "pop"
+            | "push"
+            | "collect"
+            | "now"
+            | "loads"
+            | "dumps"
+            | "items"
+            | "keys"
+            | "values"
+            | "update"
+            | "append"
+            | "extend"
+            | "format"
+            | "join"
+            | "split"
+            | "strip"
+            | "replace"
+            | "lower"
+            | "upper"
+            | "read"
+            | "write"
+            | "open"
+            | "close"
+            | "entry"
+            | "new"
+            | "default"
+            | "clone"
+            | "from"
+            | "into"
+    )
 }
 
 #[cfg(test)]
@@ -5260,5 +5355,26 @@ mod tests {
             classify_dead_code("helper_unused", "crates/x/src/core.rs").0,
             "review"
         );
+    }
+
+    #[test]
+    fn hotspot_noise_filter_excludes_archives_and_builtins() {
+        assert!(is_hotspot_noise(
+            "evidence/central-2026/update.mjs",
+            "update"
+        ));
+        assert!(is_hotspot_noise(
+            "vendor/parsers-rs/src/lib.rs",
+            "parse_fast"
+        ));
+        assert!(is_hotspot_noise("crates/core/src/task.rs", "collect"));
+        assert!(!is_hotspot_noise(
+            "app/atlas_brain/receipts.py",
+            "ReceiptStore"
+        ));
+        assert!(!is_hotspot_noise(
+            "crates/lbc-isa/src/arena.rs",
+            "expr_kind"
+        ));
     }
 }
