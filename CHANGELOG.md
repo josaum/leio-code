@@ -6,7 +6,13 @@ All notable changes to LEIO Code. Format follows [Keep a Changelog](https://keep
 
 ### Added
 
+- Added `contracts-and-docs` CI job in `.github/workflows/ci.yml` enforcing `scripts/check_doc_links.py`, `.agents/scripts/validate_swe_os.py --strict`, Python routing/distribution tests, `apps-sdk` tests, and stdio `mcp` tests (`TD-007`).
 - Aligned repository to the 3-tier Antigravity Engineering Operating System (`AGENTS.md`, scoped `.agents/rules/`, read-only specialist subagents, deterministic `.agents/hooks.json` & validator, opt-in `.githooks/commit-msg`, `.github/PULL_REQUEST_TEMPLATE.md`, and additive `docs/{engineering,adr,research}/`) plus synchronized four-repository integration ADR (`ADR-0001`).
+
+### Fixed
+
+- Fixed broken relative link `../../src/graph.rs` → `../../src/code_graph.rs` in `papers/leio-code-icse/PAPER.md` so `scripts/check_doc_links.py` passes cleanly (`TD-001`).
+- Updated stale `"18-tool"` stdio MCP references in `README.md` and `docs/PUBLIC-SOURCE.md` to `"19-tool"` matching `schema/leio-code-mcp-service-descriptor.json` (`TD-002`).
 
 ## [2.7.3] — 2026-12-08
 

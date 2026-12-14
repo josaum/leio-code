@@ -5,22 +5,22 @@ Point-in-time register of consciously accepted (`Deliberate / Prudent`) and disc
 ## Active Entries (`TD-001`–`TD-008`)
 
 ### `TD-001` — Broken Relative Link in ICSE Paper (`papers/leio-code-icse/PAPER.md`)
-- **Status:** `Open`
+- **Status:** `Closed` (`2026-12-14` — updated `../../src/graph.rs` to `../../src/code_graph.rs`; `check_doc_links.py` now exits `0`)
 - **Date / Ref:** `2026-12-13` · Commit `901b549`
 - **Fowler Quadrant:** `Inadvertent / Prudent`
-- **Rationale:** `python3 scripts/check_doc_links.py --leio-root . --workspace-root .` fails on `papers/leio-code-icse/PAPER.md` linking `../../src/graph.rs` (actual modules are `src/code_graph.rs` / `src/graph_query.rs`).
+- **Rationale:** `python3 scripts/check_doc_links.py --leio-root . --workspace-root .` failed on `papers/leio-code-icse/PAPER.md` linking `../../src/graph.rs` (actual modules are `src/code_graph.rs` / `src/graph_query.rs`).
 - **Affected Files:** `papers/leio-code-icse/PAPER.md`
-- **Ongoing Cost:** `check_doc_links.py` exits non-zero until fixed.
+- **Ongoing Cost:** Resolved — doc-link checker passes cleanly and is now gated in CI.
 - **Repayment Trigger:** Next doc/paper hygiene pass (`M2`).
 - **Owner / Target Milestone:** `@josaum` · Milestone `M2`
 
 ### `TD-002` — Stale MCP Tool Count ("18" vs Actual 19) in Docs
-- **Status:** `Open`
+- **Status:** `Closed` (`2026-12-14` — updated `README.md` and `docs/PUBLIC-SOURCE.md` to `19-tool` matching `schema/leio-code-mcp-service-descriptor.json`)
 - **Date / Ref:** `2026-12-13` · Commit `901b549`
 - **Fowler Quadrant:** `Inadvertent / Prudent`
-- **Rationale:** `README.md:12` and `docs/PUBLIC-SOURCE.md:29` still advertise `"18-tool stdio MCP"`, while `schema/leio-code-mcp-service-descriptor.json` and `docs/MCP-SURFACE-GAP.md` expose 19 stdio tools (after adding `leio_code_task`).
+- **Rationale:** `README.md:12` and `docs/PUBLIC-SOURCE.md:29` still advertised `"18-tool stdio MCP"`, while `schema/leio-code-mcp-service-descriptor.json` and `docs/MCP-SURFACE-GAP.md` expose 19 stdio tools (after adding `leio_code_task`).
 - **Affected Files:** `README.md`, `docs/PUBLIC-SOURCE.md`
-- **Ongoing Cost:** Minor documentation inaccuracy relative to live `capabilities`.
+- **Ongoing Cost:** Resolved.
 - **Repayment Trigger:** Next release (`v2.7.4` / `M2`).
 - **Owner / Target Milestone:** `@josaum` · Milestone `M2`
 
@@ -65,12 +65,12 @@ Point-in-time register of consciously accepted (`Deliberate / Prudent`) and disc
 - **Owner / Target Milestone:** `@josaum` · Milestone `M2`
 
 ### `TD-007` — Missing JS, Python & Doc-Link Gates in `.github/workflows/ci.yml`
-- **Status:** `Open`
+- **Status:** `Closed` (`2026-12-14` — added `contracts-and-docs` CI job running `check_doc_links.py`, `validate_swe_os.py --strict`, Python routing/distribution tests, `apps-sdk` tests, and stdio `mcp` tests)
 - **Date / Ref:** `2026-12-13` · Commit `901b549`
 - **Fowler Quadrant:** `Deliberate / Prudent`
-- **Rationale:** `.github/workflows/ci.yml` runs only Rust `fmt`, `clippy`, `cargo test`, and `leio-harness` coverage — omitting `npm test --prefix mcp`, `npm test --prefix apps-sdk`, `python3 -m unittest discover -s tests`, and `scripts/check_doc_links.py` (which allowed `TD-001` to slip past CI).
+- **Rationale:** `.github/workflows/ci.yml` previously ran only Rust `fmt`, `clippy`, `cargo test`, and `leio-harness` coverage — omitting `npm test --prefix mcp`, `npm test --prefix apps-sdk`, Python routing tests, and `scripts/check_doc_links.py` (which allowed `TD-001` to slip past CI).
 - **Affected Files:** `.github/workflows/ci.yml`
-- **Ongoing Cost:** MCP/Apps-SDK and doc-link regressions require manual `make verify`.
+- **Ongoing Cost:** Resolved — JS, Python routing, SWE OS, and doc-link gates now execute on every PR.
 - **Repayment Trigger:** Expand `ci.yml` with Node/Python/doc-link jobs (`M2`).
 - **Owner / Target Milestone:** `@josaum` · Milestone `M2`
 
