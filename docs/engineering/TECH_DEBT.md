@@ -1,0 +1,85 @@
+# Technical Debt Register — LEIO Code
+
+Point-in-time register of consciously accepted (`Deliberate / Prudent`) and discovered (`Inadvertent`) debt using Martin Fowler's Quadrant. `Deliberate / Reckless` debt is rejected. Every new `TODO(TD-NNN)` in code MUST map here.
+
+## Active Entries (`TD-001`–`TD-008`)
+
+### `TD-001` — Broken Relative Link in ICSE Paper (`papers/leio-code-icse/PAPER.md`)
+- **Status:** `Open`
+- **Date / Ref:** `2026-12-13` · Commit `901b549`
+- **Fowler Quadrant:** `Inadvertent / Prudent`
+- **Rationale:** `python3 scripts/check_doc_links.py --leio-root . --workspace-root .` fails on `papers/leio-code-icse/PAPER.md` linking `../../src/graph.rs` (actual modules are `src/code_graph.rs` / `src/graph_query.rs`).
+- **Affected Files:** `papers/leio-code-icse/PAPER.md`
+- **Ongoing Cost:** `check_doc_links.py` exits non-zero until fixed.
+- **Repayment Trigger:** Next doc/paper hygiene pass (`M2`).
+- **Owner / Target Milestone:** `@josaum` · Milestone `M2`
+
+### `TD-002` — Stale MCP Tool Count ("18" vs Actual 19) in Docs
+- **Status:** `Open`
+- **Date / Ref:** `2026-12-13` · Commit `901b549`
+- **Fowler Quadrant:** `Inadvertent / Prudent`
+- **Rationale:** `README.md:12` and `docs/PUBLIC-SOURCE.md:29` still advertise `"18-tool stdio MCP"`, while `schema/leio-code-mcp-service-descriptor.json` and `docs/MCP-SURFACE-GAP.md` expose 19 stdio tools (after adding `leio_code_task`).
+- **Affected Files:** `README.md`, `docs/PUBLIC-SOURCE.md`
+- **Ongoing Cost:** Minor documentation inaccuracy relative to live `capabilities`.
+- **Repayment Trigger:** Next release (`v2.7.4` / `M2`).
+- **Owner / Target Milestone:** `@josaum` · Milestone `M2`
+
+### `TD-003` — Missing `public/README.md` Referenced by `Cargo.toml:13`
+- **Status:** `Open`
+- **Date / Ref:** `2026-12-13` · Commit `901b549`
+- **Fowler Quadrant:** `Inadvertent / Prudent`
+- **Rationale:** `Cargo.toml:13` specifies `readme = "public/README.md"` from the upstream private-export layout, whereas this public repository places `README.md` at root.
+- **Affected Files:** `Cargo.toml`
+- **Ongoing Cost:** `cargo package` / crates.io packaging warns or fails without `public/README.md`.
+- **Repayment Trigger:** Next upstream export / crates.io release (`M2`).
+- **Owner / Target Milestone:** `@josaum` · Milestone `M2`
+
+### `TD-004` — Unpinned Major-Only Rust Builder in Root `Dockerfile`
+- **Status:** `Open`
+- **Date / Ref:** `2026-12-13` · Commit `901b549`
+- **Fowler Quadrant:** `Deliberate / Prudent`
+- **Rationale:** Root `Dockerfile:1` uses `FROM lukemathwalker/cargo-chef:latest-rust-1 AS chef` instead of pinning `1.98` like `rust-toolchain.toml` (`1.98.1`) and `apps-sdk/Dockerfile:3` (`FROM rust:1.98-bookworm`), and line 36 installs `uv` via `curl ... | sh || true`.
+- **Affected Files:** `Dockerfile`
+- **Ongoing Cost:** Docker builds can silently drift ahead of pinned `1.98.1`.
+- **Repayment Trigger:** Pin builder image to `1.98` (`M2`).
+- **Owner / Target Milestone:** `@josaum` · Milestone `M2`
+
+### `TD-005` — Stale Private/Legacy Paths in Repo-Local Agent Docs & Scripts
+- **Status:** `Open`
+- **Date / Ref:** `2026-12-13` · Commit `901b549`
+- **Fowler Quadrant:** `Inadvertent / Prudent`
+- **Rationale:** `.agents/skills/run-leio-code/SKILL.md:47` invokes `.Codex/skills/run-leio-code/smoke.sh .` (actual path `.agents/skills/run-leio-code/smoke.sh`); `crates/leio-harness/AGENTS.md:3-17` references private host paths (`~/projects/leio-code`, `~/.hermes/SHIP.md`); `scripts/check_doc_links.py:19` retains `_WS_PREFIX = Path("/Users/josaum/projects/example-workspace")`.
+- **Affected Files:** `.agents/skills/run-leio-code/SKILL.md`, `crates/leio-harness/AGENTS.md`, `scripts/check_doc_links.py`
+- **Ongoing Cost:** Confusing smoke invocation on case-sensitive Linux filesystems and stale host paths.
+- **Repayment Trigger:** Next upstream export sync (`M2`).
+- **Owner / Target Milestone:** `@josaum` · Milestone `M2`
+
+### `TD-006` — `CHANGELOG.md` Historical Ordering & Format Drift
+- **Status:** `Open`
+- **Date / Ref:** `2026-12-13` · Commit `901b549`
+- **Fowler Quadrant:** `Inadvertent / Prudent`
+- **Rationale:** Historical entries use em-dashes (`—`) rather than Keep a Changelog hyphens (`-`), and `## [2.6.5] — 2026-09-23` appears above `## [2.6.6] — 2026-10-26` (`CHANGELOG.md:63,92`).
+- **Affected Files:** `CHANGELOG.md`
+- **Ongoing Cost:** Minor chronological confusion when reading `v2.6.x` history.
+- **Repayment Trigger:** Next release cleanup (`M2`).
+- **Owner / Target Milestone:** `@josaum` · Milestone `M2`
+
+### `TD-007` — Missing JS, Python & Doc-Link Gates in `.github/workflows/ci.yml`
+- **Status:** `Open`
+- **Date / Ref:** `2026-12-13` · Commit `901b549`
+- **Fowler Quadrant:** `Deliberate / Prudent`
+- **Rationale:** `.github/workflows/ci.yml` runs only Rust `fmt`, `clippy`, `cargo test`, and `leio-harness` coverage — omitting `npm test --prefix mcp`, `npm test --prefix apps-sdk`, `python3 -m unittest discover -s tests`, and `scripts/check_doc_links.py` (which allowed `TD-001` to slip past CI).
+- **Affected Files:** `.github/workflows/ci.yml`
+- **Ongoing Cost:** MCP/Apps-SDK and doc-link regressions require manual `make verify`.
+- **Repayment Trigger:** Expand `ci.yml` with Node/Python/doc-link jobs (`M2`).
+- **Owner / Target Milestone:** `@josaum` · Milestone `M2`
+
+### `TD-008` — JSON-LD 1.2 Parser Blocker (`oxjsonld 0.2.6`)
+- **Status:** `Open`
+- **Date / Ref:** `2026-12-13` · Commit `901b549`
+- **Fowler Quadrant:** `Deliberate / Prudent`
+- **Rationale:** `oxjsonld 0.2.6` rejects `@version: 1.2`, keeping `src/jsonld.rs` in JSON-LD 1.1 compatibility mode (`docs/linked-data-standards.md:10`).
+- **Affected Files:** `src/jsonld.rs`, `mcp/contracts/context.jsonld`, `Cargo.toml`
+- **Ongoing Cost:** Cannot emit RDF 1.2 JSON-LD `@version: 1.2` native syntax yet.
+- **Repayment Trigger:** Upstream `oxjsonld` / `oxigraph` release supporting JSON-LD 1.2 (`M3`).
+- **Owner / Target Milestone:** `@josaum` · Milestone `M3`

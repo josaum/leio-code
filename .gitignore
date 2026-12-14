@@ -52,3 +52,6 @@ benchmarks/experiments/
 
 # Standalone repository doctor builds
 /tools/leio-self-doctors/target/
+
+# Antigravity teamwork runtime artifacts
+.agents/teamwork/

@@ -2,6 +2,12 @@
 
 All notable changes to LEIO Code. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow the crate version in `Cargo.toml`.
 
+## [Unreleased]
+
+### Added
+
+- Aligned repository to the 3-tier Antigravity Engineering Operating System (`AGENTS.md`, scoped `.agents/rules/`, read-only specialist subagents, deterministic `.agents/hooks.json` & validator, opt-in `.githooks/commit-msg`, `.github/PULL_REQUEST_TEMPLATE.md`, and additive `docs/{engineering,adr,research}/`) plus synchronized four-repository integration ADR (`ADR-0001`).
+
 ## [2.7.3] — 2026-12-08
 
 ### Fixed
