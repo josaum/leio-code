@@ -21,6 +21,7 @@ let lastSourceText = "";
 let lastSourceLoc = "";
 let lastPathMarkdown = "";
 let lastSignals = null;
+let signalSeverityFilter = "all";
 let lastDeadCodePayload = null;
 let activeClaudeJobId = null;
 let claudePollTimer = null;
@@ -30,6 +31,100 @@ let claudePromptDirty = false;
 let signalItemsById = new Map();
 let suppressHashSync = false;
 const expandedLists = new Set();
+
+function formatInlineMd(raw) {
+  return esc(raw)
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+}
+
+function renderMarkdownRich(md) {
+  const text = String(md || "").replace(/\r\n/g, "\n");
+  const lines = text.split("\n");
+  const out = [];
+  let inFence = false;
+  let fenceLines = [];
+  let listTag = null;
+
+  const closeList = () => {
+    if (listTag) {
+      out.push(`</${listTag}>`);
+      listTag = null;
+    }
+  };
+
+  for (const line of lines) {
+    if (line.trim().startsWith("```")) {
+      closeList();
+      if (!inFence) {
+        inFence = true;
+        fenceLines = [];
+      } else {
+        out.push(
+          `<pre class="code-viewer">${fenceLines.map((l) => `<div class="code-txt">${highlightCodeLine(l)}</div>`).join("")}</pre>`
+        );
+        inFence = false;
+      }
+      continue;
+    }
+    if (inFence) {
+      fenceLines.push(line);
+      continue;
+    }
+    const trimmed = line.trim();
+    if (!trimmed) {
+      closeList();
+      continue;
+    }
+    const hm = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    if (hm) {
+      closeList();
+      const lvl = Math.min(4, Math.max(2, hm[1].length));
+      out.push(`<h${lvl}>${formatInlineMd(hm[2])}</h${lvl}>`);
+      continue;
+    }
+    const ulm = trimmed.match(/^[-*]\s+(.+)$/);
+    if (ulm) {
+      if (listTag !== "ul") {
+        closeList();
+        out.push("<ul>");
+        listTag = "ul";
+      }
+      out.push(`<li>${formatInlineMd(ulm[1])}</li>`);
+      continue;
+    }
+    const olm = trimmed.match(/^\d+\.\s+(.+)$/);
+    if (olm) {
+      if (listTag !== "ol") {
+        closeList();
+        out.push("<ol>");
+        listTag = "ol";
+      }
+      out.push(`<li>${formatInlineMd(olm[1])}</li>`);
+      continue;
+    }
+    closeList();
+    out.push(`<p>${formatInlineMd(trimmed)}</p>`);
+  }
+  closeList();
+  if (inFence && fenceLines.length) {
+    out.push(
+      `<pre class="code-viewer">${fenceLines.map((l) => `<div class="code-txt">${highlightCodeLine(l)}</div>`).join("")}</pre>`
+    );
+  }
+  return out.join("");
+}
+
+function hydrateInteractiveA11y(root = document) {
+  root
+    .querySelectorAll(
+      ".list-item[data-open-symbol], .list-item[data-open-concept], .list-item[data-select-webmcp], .list-item[data-facet-source], .list-item[data-source-path], .hotspot-row"
+    )
+    .forEach((el) => {
+      if (!el.hasAttribute("tabindex")) el.setAttribute("tabindex", "0");
+      if (!el.hasAttribute("role")) el.setAttribute("role", "button");
+    });
+}
 
 function renderCappedList(containerId, items, limit, renderRow, emptyText) {
   const el = document.getElementById(containerId);
@@ -49,6 +144,7 @@ function renderCappedList(containerId, items, limit, renderRow, emptyText) {
         ? `<button type="button" class="btn btn-sm show-more-btn" data-collapse-list="${esc(containerId)}">Show fewer</button>`
         : "");
   el._lastCappedArgs = { items, limit, renderRow, emptyText };
+  hydrateInteractiveA11y(el);
 }
 const stageZoom = { moduleDagStage: 1, callGraphStage: 1, fcaLatticeStage: 1 };
 
@@ -516,6 +612,38 @@ function renderAttentionItem(item) {
     </div>`;
 }
 
+function renderSignalFeed() {
+  const data = lastSignals;
+  const feed = document.getElementById("signalFeed");
+  if (!data || !feed) return;
+  const reds = data.red_alerts || [];
+  const warns = data.warnings || [];
+  const insts = data.instructions || [];
+  const f = signalSeverityFilter;
+
+  document.querySelectorAll("[data-signal-filter]").forEach((btn) => {
+    btn.setAttribute("aria-pressed", String(btn.dataset.signalFilter === f));
+  });
+
+  signalItemsById.clear();
+  const blocks = [];
+  if (reds.length && (f === "all" || f === "red_alert")) {
+    blocks.push(`<div class="attention-group-label">Blocking Issues (Stop / Fix First)</div>`);
+    blocks.push(...reds.map(renderAttentionItem));
+  }
+  if (warns.length && (f === "all" || f === "warning")) {
+    blocks.push(`<div class="attention-group-label">Anomalies &amp; Drift to Verify</div>`);
+    blocks.push(...warns.map(renderAttentionItem));
+  }
+  if (insts.length && (f === "all" || f === "instruction")) {
+    blocks.push(`<div class="attention-group-label">Recommended Next Actions</div>`);
+    blocks.push(...insts.map(renderAttentionItem));
+  }
+  feed.innerHTML = blocks.length
+    ? blocks.join("")
+    : `<div class="muted" style="padding:8px 0">No signals in this filter tier.</div>`;
+}
+
 async function loadSignals(signal = null) {
   const data = await fetchJson("/api/signals", signal ? { signal } : {});
   lastSignals = data;
@@ -544,8 +672,11 @@ async function loadSignals(signal = null) {
 
   const rPill = document.getElementById("signalRedPill");
   const wPill = document.getElementById("signalWarnPill");
-  if (rPill) rPill.style.display = reds.length ? "inline-block" : "none";
-  if (wPill) wPill.style.display = warns.length ? "inline-block" : "none";
+  if (rPill) rPill.style.display = reds.length ? "inline-flex" : "none";
+  if (wPill) wPill.style.display = warns.length ? "inline-flex" : "none";
+  if ((signalSeverityFilter === "red_alert" && !reds.length) || (signalSeverityFilter === "warning" && !warns.length)) {
+    signalSeverityFilter = "all";
+  }
 
   const alertTotal = reds.length + warns.length;
   const tabAlerts = document.getElementById("tabCountAlerts");
@@ -569,24 +700,7 @@ async function loadSignals(signal = null) {
     }
   }
 
-  const feed = document.getElementById("signalFeed");
-  if (feed) {
-    signalItemsById.clear();
-    const blocks = [];
-    if (reds.length) {
-      blocks.push(`<div class="attention-group-label">Blocking Issues (Stop / Fix First)</div>`);
-      blocks.push(...reds.map(renderAttentionItem));
-    }
-    if (warns.length) {
-      blocks.push(`<div class="attention-group-label">Anomalies &amp; Drift to Verify</div>`);
-      blocks.push(...warns.map(renderAttentionItem));
-    }
-    if (insts.length) {
-      blocks.push(`<div class="attention-group-label">Recommended Next Actions</div>`);
-      blocks.push(...insts.map(renderAttentionItem));
-    }
-    feed.innerHTML = blocks.join("");
-  }
+  renderSignalFeed();
   return data;
 }
 
@@ -1166,7 +1280,8 @@ function renderModuleInspector(mg, modId) {
 
 function renderHotspotList(containerId, items, metricKey, unit, barClass) {
   const maxVal = Math.max(1, ...items.map((x) => x[metricKey] || 0));
-  document.getElementById(containerId).innerHTML = items
+  const box = document.getElementById(containerId);
+  box.innerHTML = items
     .map((item) => {
       const val = item[metricKey] || 0;
       const pct = Math.max(4, Math.round((val / maxVal) * 100));
@@ -1184,6 +1299,7 @@ function renderHotspotList(containerId, items, metricKey, unit, barClass) {
         </div>`;
     })
     .join("");
+  hydrateInteractiveA11y(box);
 }
 
 /* ==================== VIEW 2: CALL GRAPH ==================== */
@@ -1912,6 +2028,13 @@ document.addEventListener("click", async (ev) => {
   const tabJump = ev.target.closest("[data-jump-tab]");
   if (tabJump) return switchTab(tabJump.dataset.jumpTab);
 
+  const sigFilter = ev.target.closest("[data-signal-filter]");
+  if (sigFilter) {
+    signalSeverityFilter = sigFilter.dataset.signalFilter || "all";
+    renderSignalFeed();
+    return;
+  }
+
   const solveSig = ev.target.closest("[data-solve-signal]");
   if (solveSig) {
     const item = signalItemsById.get(solveSig.dataset.solveSignal) || null;
@@ -2177,6 +2300,11 @@ document.getElementById("cmdInput").addEventListener("keydown", (ev) => {
 });
 
 document.addEventListener("keydown", (ev) => {
+  if ((ev.key === "Enter" || ev.key === " ") && ev.target?.matches?.(".list-item[tabindex='0'], .hotspot-row[tabindex='0']")) {
+    ev.preventDefault();
+    ev.target.click();
+    return;
+  }
   if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
     ev.preventDefault();
     const open = document.getElementById("cmdBackdrop").style.display === "flex";
@@ -2336,8 +2464,8 @@ async function startClaudeSolve() {
   stopClaudePolling();
   claudeLastOutput = "";
   toolsEl.innerHTML = "";
-  outEl.style.display = "block";
-  outEl.textContent = "Launching Claude Code CLI on your Enterprise/Max subscription…";
+  outEl.style.display = "flex";
+  outEl.innerHTML = `<p class="muted">Launching Claude Code CLI on your Enterprise/Max subscription…</p>`;
   startBtn.disabled = true;
   stopBtn.style.display = "inline-flex";
   copyBtn.style.display = "none";
@@ -2359,7 +2487,7 @@ async function startClaudeSolve() {
     startBtn.disabled = false;
     stopBtn.style.display = "none";
     statusEl.textContent = `Error: ${res.error || "failed to start"}`;
-    outEl.textContent = res.error || "Failed to start Claude Code CLI.";
+    outEl.innerHTML = `<p style="color:var(--rose)">${esc(res.error || "Failed to start Claude Code CLI.")}</p>`;
     showToast(res.error || "Failed to start Claude", "error");
     return res;
   }
@@ -2386,7 +2514,7 @@ async function startClaudeSolve() {
         chip.textContent = `Fallback: ${ev.from_model} (${ev.from_effort}) → ${ev.to_model} (${ev.to_effort})`;
         toolsEl.appendChild(chip);
         chunks = [];
-        outEl.textContent = `${ev.from_model} (${ev.from_effort}) unavailable — switching to ${ev.to_model} (effort: ${ev.to_effort})…`;
+        outEl.innerHTML = `<p class="muted">${esc(ev.from_model)} (${esc(ev.from_effort)}) unavailable — switching to ${esc(ev.to_model)} (effort: ${esc(ev.to_effort)})…</p>`;
         showToast(`Fable 5.2 unavailable — switched to Sonnet 5.5 (effort: high)`, "warn");
       } else if (ev.kind === "tool_use") {
         const chip = document.createElement("span");
@@ -2395,13 +2523,13 @@ async function startClaudeSolve() {
         toolsEl.appendChild(chip);
       } else if (ev.kind === "text" && ev.text) {
         chunks.push(ev.text);
-        outEl.textContent = chunks.join("\n\n");
+        outEl.innerHTML = renderMarkdownRich(chunks.join("\n\n"));
       } else if (ev.kind === "stderr" && ev.text) {
-        chunks.push(`[stderr] ${ev.text}`);
-        outEl.textContent = chunks.join("\n\n");
+        chunks.push(`\`[stderr]\` ${ev.text}`);
+        outEl.innerHTML = renderMarkdownRich(chunks.join("\n\n"));
       } else if (ev.kind === "result" && ev.text) {
         claudeLastOutput = ev.text;
-        outEl.textContent = ev.text;
+        outEl.innerHTML = renderMarkdownRich(ev.text);
       }
     }
 
@@ -2416,7 +2544,7 @@ async function startClaudeSolve() {
     stopBtn.style.display = "none";
     claudeLastOutput = st.final_text || chunks.join("\n\n");
     if (claudeLastOutput) {
-      outEl.textContent = claudeLastOutput;
+      outEl.innerHTML = renderMarkdownRich(claudeLastOutput);
       copyBtn.style.display = "inline-flex";
     }
     const turns = st.usage?.num_turns ? ` · ${st.usage.num_turns} turn(s)` : "";
@@ -2441,6 +2569,15 @@ async function startClaudeSolve() {
 }
 
 document.getElementById("btnSolveClaudeHero")?.addEventListener("click", () => openClaudeSolveModal(null));
+document.getElementById("btnRefreshSignals")?.addEventListener("click", async () => {
+  showProgress(true);
+  try {
+    await Promise.all([loadSignals(), loadDiffImpact()]);
+    showToast("Re-checked live repository signals");
+  } finally {
+    showProgress(false);
+  }
+});
 document.getElementById("claudeModeSelect")?.addEventListener("change", () => refreshAdaptivePromptInModal(false));
 document.getElementById("claudePromptInput")?.addEventListener("input", () => {
   claudePromptDirty = true;

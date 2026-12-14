@@ -1331,6 +1331,57 @@ body:has(#claudeSolveDialog[open]) { overflow: hidden; }
   font-size: 13.5px;
   line-height: 1.5;
 }
+.filter-pill {
+  cursor: pointer;
+  min-height: 34px;
+  transition: transform 0.1s ease, box-shadow 0.14s ease;
+}
+.filter-pill:hover { transform: translateY(-1px); }
+.filter-pill[aria-pressed="true"] {
+  box-shadow: 0 0 0 2px var(--bg-card), 0 0 0 4px var(--indigo);
+}
+.claude-output-md {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 18px 20px;
+  font-size: 15px;
+  line-height: 1.65;
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.claude-output-md h2, .claude-output-md h3, .claude-output-md h4 {
+  margin: 6px 0 2px;
+  color: var(--text);
+  line-height: 1.35;
+}
+.claude-output-md h2 { font-size: 18px; }
+.claude-output-md h3 { font-size: 16px; }
+.claude-output-md p { margin: 0; max-width: 78ch; }
+.claude-output-md ul, .claude-output-md ol {
+  margin: 0;
+  padding-left: 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-width: 78ch;
+}
+.claude-output-md pre.code-viewer {
+  margin: 4px 0;
+  padding: 12px 14px;
+  font-size: 13.5px;
+  line-height: 1.55;
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  overflow-x: auto;
+}
+.list-item[tabindex="0"]:focus-visible, .hotspot-row[tabindex="0"]:focus-visible {
+  outline: 3px solid var(--indigo);
+  outline-offset: 2px;
+}
 @media (max-width: 760px) {
   .claude-controls { grid-template-columns: 1fr; }
   #claudeSolveDialog { width: 100%; height: 100dvh; max-height: none; border-radius: 0; border: 0; }
