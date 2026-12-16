@@ -14,6 +14,10 @@ All notable changes to LEIO Code. Format follows [Keep a Changelog](https://keep
 - Fixed broken relative link `../../src/graph.rs` → `../../src/code_graph.rs` in `papers/leio-code-icse/PAPER.md` so `scripts/check_doc_links.py` passes cleanly (`TD-001`).
 - Updated stale `"18-tool"` stdio MCP references in `README.md` and `docs/PUBLIC-SOURCE.md` to `"19-tool"` matching `schema/leio-code-mcp-service-descriptor.json` (`TD-002`).
 
+### Changed
+
+- Arrow crates move from `=58.3.0` to `=60.1.0` in the root crate and `leio-harness` (`Y-004`, ADR-0001); the locks also move the `zstd` and `lz4_flex` crates to 0.14, which Arrow 60 requires (bundled zstd library stays 1.5.7), `atoi` to 3 and add `base64` 0.23 beside 0.22. No source changes.
+
 ## [2.7.3] — 2026-12-08
 
 ### Fixed
