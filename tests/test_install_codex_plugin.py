@@ -172,6 +172,21 @@ class InstallCodexPluginTests(unittest.TestCase):
                 install_codex_plugin.prepare_mcp_dependencies(plugin_root)
             run_mock.assert_not_called()
 
+    def test_prepare_mcp_dependencies_names_npm_when_it_is_not_on_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mcp_dir = Path(tmp) / "mcp"
+            mcp_dir.mkdir()
+            (mcp_dir / "package.json").write_text("{}", encoding="utf-8")
+
+            with (
+                mock.patch.object(install_codex_plugin.shutil, "which", return_value=None),
+                mock.patch.object(install_codex_plugin.subprocess, "run", side_effect=FileNotFoundError) as run_mock,
+                self.assertRaisesRegex(RuntimeError, "npm is required"),
+            ):
+                install_codex_plugin.prepare_mcp_dependencies(Path(tmp))
+
+            self.assertEqual(run_mock.call_args.args[0], ["npm", "install", "--omit=dev"])
+
     def test_prepare_mcp_dependencies_uses_npm_ci_when_lockfile_exists(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             plugin_root = Path(tmp)
@@ -180,12 +195,16 @@ class InstallCodexPluginTests(unittest.TestCase):
             (mcp_dir / "package.json").write_text("{}", encoding="utf-8")
             (mcp_dir / "package-lock.json").write_text("{}", encoding="utf-8")
 
-            with mock.patch.object(install_codex_plugin.subprocess, "run") as run_mock:
+            npm = str(Path(tmp) / "bin" / "npm")
+            with (
+                mock.patch.object(install_codex_plugin.shutil, "which", return_value=npm),
+                mock.patch.object(install_codex_plugin.subprocess, "run") as run_mock,
+            ):
                 install_codex_plugin.prepare_mcp_dependencies(plugin_root)
 
             run_mock.assert_called_once()
             args, kwargs = run_mock.call_args
-            self.assertEqual(args[0], ["npm", "ci", "--omit=dev"])
+            self.assertEqual(args[0], [npm, "ci", "--omit=dev"])
             self.assertEqual(kwargs["cwd"], mcp_dir)
             self.assertTrue(kwargs["check"])
 
