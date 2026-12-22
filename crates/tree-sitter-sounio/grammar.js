@@ -1398,13 +1398,28 @@ module.exports = grammar({
     // `_expression`.
     _diverging_expression: $ => prec.right(seq(
       field('left', $._operand),
-      field('operator', choice('||', '&&')),
-      field('right', choice(
-        $.return_expression,
-        $.break_expression,
-        $.continue_expression,
-      )),
+      choice(
+        seq(field('operator', choice('||', '&&')), field('right', $._diverging_operand)),
+        // In `a || b && return 0` the `&&` binds first, so the whole right
+        // side diverges.
+        seq(
+          field('operator', '||'),
+          field('right', alias($._diverging_and, $.binary_expression)),
+        ),
+      ),
     )),
+
+    _diverging_and: $ => prec.right(PREC.and, seq(
+      field('left', $._operand),
+      field('operator', '&&'),
+      field('right', $._diverging_operand),
+    )),
+
+    _diverging_operand: $ => choice(
+      $.return_expression,
+      $.break_expression,
+      $.continue_expression,
+    ),
 
     range_expression: $ => prec.left(PREC.range, seq(
       $._operand,

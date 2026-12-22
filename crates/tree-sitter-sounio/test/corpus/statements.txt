@@ -891,3 +891,108 @@ fn main() -> i64 with Async {
       (expression_statement
         (unary_expression
           argument: (integer_literal))))))
+
+=============================================
+A division on a new line ends a block operand
+=============================================
+
+fn half(a: bool) -> i64 {
+    let x = 10 + if a { 1 } else { 2 }
+        / 2
+    let y = 10 + if a { 1 } else { 2 }
+        /* halved */ / 2
+    x + y
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (primitive_type)))
+    return_type: (primitive_type)
+    body: (block
+      (let_declaration
+        pattern: (identifier)
+        value: (binary_expression
+          left: (binary_expression
+            left: (integer_literal)
+            right: (if_expression
+              condition: (identifier)
+              consequence: (block
+                (expression_statement
+                  (integer_literal)))
+              alternative: (else_clause
+                (block
+                  (expression_statement
+                    (integer_literal))))))
+          right: (integer_literal)))
+      (let_declaration
+        pattern: (identifier)
+        value: (binary_expression
+          left: (binary_expression
+            left: (integer_literal)
+            right: (if_expression
+              condition: (identifier)
+              consequence: (block
+                (expression_statement
+                  (integer_literal)))
+              alternative: (else_clause
+                (block
+                  (expression_statement
+                    (integer_literal)))))
+            (block_comment))
+          right: (integer_literal)))
+      (expression_statement
+        (binary_expression
+          left: (identifier)
+          right: (identifier))))))
+
+===================================================
+A logical operator before a diverging operand nests
+===================================================
+
+fn ready(a: bool, b: bool) -> i64 {
+    a || b && return 1
+    while true {
+        a || b && break
+    }
+    0
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (primitive_type))
+      (parameter
+        name: (identifier)
+        type: (primitive_type)))
+    return_type: (primitive_type)
+    body: (block
+      (expression_statement
+        (binary_expression
+          left: (identifier)
+          right: (binary_expression
+            left: (identifier)
+            right: (return_expression
+              (integer_literal)))))
+      (expression_statement
+        (while_expression
+          condition: (boolean_literal)
+          body: (block
+            (expression_statement
+              (binary_expression
+                left: (identifier)
+                right: (binary_expression
+                  left: (identifier)
+                  right: (break_expression)))))))
+      (expression_statement
+        (integer_literal)))))

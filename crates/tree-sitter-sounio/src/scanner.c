@@ -285,6 +285,12 @@ bool tree_sitter_sounio_external_scanner_scan(void *payload, TSLexer *lexer, con
             }
             return scan_block_break(lexer, newline);
         }
+        // A division on a new line: the block before it ends like before any
+        // other operator. The token is empty, so the `/` is not consumed.
+        if (may_break && (newline || owed)) {
+            lexer->result_symbol = BLOCK_BREAK;
+            return true;
+        }
         return false;
     }
 
