@@ -13,6 +13,7 @@ All notable changes to LEIO Code. Format follows [Keep a Changelog](https://keep
 ### Fixed
 
 - A very deeply nested file can no longer overflow the stack and abort indexing or `export code-graph`.
+- A file with a source extension that is not valid UTF-8 no longer fails the whole index. It is listed with no symbols and reported as skipped.
 - `graph importers-of app.go` (or `app.c`, `app.sio`) reports the importers of the Python module `app.go` when the index holds that module and no such file. It used to report every importer of the package `app`.
 - The code graph names the function in a Rust `f::<T>()` call. It used to name the type argument.
 - RDF files between 2 and 8 MiB, which were already indexed, can now be read back by `nav` and `find text`.

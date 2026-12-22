@@ -426,8 +426,33 @@ pub fn build_or_update_index(root: &Path, index_path: &Path, quiet: bool) -> Res
             continue;
         }
 
-        let content = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
+        let content = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            // Binary data under a source name: `.sio` is also an event-data
+            // format, `.ts` a video stream. The file is recorded without a
+            // language, so that the run goes on and the index stays fresh.
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                if !quiet {
+                    eprintln!("skipped {rel}: not valid UTF-8");
+                }
+                files.push(FileRecord {
+                    path: rel,
+                    language: SourceLanguage::Text,
+                    bytes,
+                    modified_unix_ms,
+                    symbols: Vec::new(),
+                    env_vars: Vec::new(),
+                    redis_keys: Vec::new(),
+                    subprocess_calls: Vec::new(),
+                    http_calls: Vec::new(),
+                    unresolved_edges: Vec::new(),
+                });
+                continue;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("failed to read {}", path.display()));
+            }
+        };
         let language = detect_language(&path);
         let symbols = extract_symbols(&rel, language, &content);
         let env_vars = extract_env_vars(&rel, language, &content);
@@ -2219,6 +2244,36 @@ mod tests {
         fs::write(root.path().join("large.json"), vec![b' '; 512 * 1024 + 1])
             .expect("write oversized source");
         assert!(load_fresh_index(root.path(), &index_path).is_some());
+    }
+
+    /// `.sio` is also the extension of a binary event-data format. Before
+    /// Sounio was indexed such a file was not looked at; it must not fail
+    /// the run now.
+    #[test]
+    fn a_source_name_on_binary_data_does_not_fail_the_index() {
+        let root = tempfile::tempdir().expect("temporary repository");
+        fs::write(root.path().join("events.sio"), [0x00, 0xff, 0xfe, 0xc3]).expect("binary");
+        fs::write(root.path().join("ok.py"), "def ok():\n    return 1\n").expect("source");
+        let index_path = default_index_path(root.path());
+
+        let index = build_or_update_index(root.path(), &index_path, true).expect("build index");
+        let mut found: Vec<_> = index
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.language, file.symbols.len()))
+            .collect();
+        found.sort_by_key(|(path, ..)| *path);
+        assert_eq!(
+            found,
+            [
+                ("events.sio", SourceLanguage::Text, 0),
+                ("ok.py", SourceLanguage::Python, 1)
+            ]
+        );
+        assert!(
+            load_fresh_index(root.path(), &index_path).is_some(),
+            "the binary file must not make the index stale"
+        );
     }
 
     #[test]
