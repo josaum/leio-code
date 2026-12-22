@@ -2327,6 +2327,21 @@ fn graph_queries(files: &[ScoredFile], symbols: &[ScoredEntity], limit: usize) -
     queries
 }
 
+/// A file path as one argument of a POSIX shell command. File names come from
+/// the repository, and the command is handed to whoever runs the plan.
+fn shell_word(path: &str) -> String {
+    // A leading `-` would be read as an option.
+    let path = match path.starts_with('-') {
+        true => format!("./{path}"),
+        false => path.to_string(),
+    };
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-');
+    match path.chars().all(plain) && !path.is_empty() {
+        true => path,
+        false => format!("'{}'", path.replace('\'', "'\\''")),
+    }
+}
+
 fn tests_to_run(files: &[ScoredFile], task_tokens: &[String]) -> Vec<Value> {
     let mut commands = BTreeSet::new();
 
@@ -2336,7 +2351,7 @@ fn tests_to_run(files: &[ScoredFile], task_tokens: &[String]) -> Vec<Value> {
             // Most Sounio files are libraries, so checking a file is its test.
             // The directory rules below would answer with Cargo or Python.
             commands.insert((
-                format!("souc check {path}"),
+                format!("souc check {}", shell_word(path)),
                 "Sounio source is in the ranked context".to_string(),
             ));
             continue;
@@ -3109,6 +3124,21 @@ fn tokenize(value: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_name_is_one_argument_of_the_command_it_goes_into() {
+        for (path, word) in [
+            ("stdlib/math/core.sio", "stdlib/math/core.sio"),
+            ("a b.sio", "'a b.sio'"),
+            ("x; rm -rf y.sio", "'x; rm -rf y.sio'"),
+            ("$(id).sio", "'$(id).sio'"),
+            ("it's.sio", "'it'\\''s.sio'"),
+            ("-o.sio", "./-o.sio"),
+            ("-o x.sio", "'./-o x.sio'"),
+        ] {
+            assert_eq!(shell_word(path), word, "{path}");
+        }
+    }
     use crate::model::{
         AccessKind, FileRecord, RepoIndex, SourceLanguage, SymbolKind, SymbolOccurrence,
     };
