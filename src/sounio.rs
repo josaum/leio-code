@@ -20,6 +20,10 @@ use crate::model::SymbolKind;
 /// The compiler tries at most this many directories above the importing file.
 const MAX_ANCESTORS: usize = 8;
 
+/// The compiler loads at most this many modules for one program: its module
+/// graph saturates there (`node_count >= 256` in `module_frontend.sio`).
+const MAX_LOADED_MODULES: usize = 256;
+
 /// Names the compiler answers itself (`bsh_name_is_intercepted_builtin` in
 /// `private_fn_identity.sio`). A call reaches a user function of such a name
 /// only from the module that declares it, or from one that imports it straight
@@ -164,6 +168,11 @@ fn type_name<'a>(mut node: Node<'_>, source: &'a str) -> Option<&'a str> {
     (!text.is_empty()).then_some(text)
 }
 
+/// The name of the type a function says it returns.
+pub(crate) fn result_type<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    type_name(node.child_by_field_name("return_type")?, source)
+}
+
 /// Whether a glob import of the module brings a declaration into scope.
 ///
 /// The compiler also lets a named import reach a bare `extern fn` that has no
@@ -221,15 +230,26 @@ pub(crate) enum Receiver {
     Untyped,
     /// A local variable of this type.
     Typed(String),
+    /// A local variable bound to `T::new(..)`: a `T` if `new` says it returns one.
+    Constructed(String),
 }
 
 /// The variables in scope during a walk. A variable hides a function of its
 /// name, and a method call is resolved through the type of its receiver.
 #[derive(Default)]
 pub(crate) struct Locals<'a> {
-    bound: Vec<(&'a str, Option<&'a str>)>,
+    bound: Vec<(&'a str, Option<Known<'a>>)>,
     /// Changes that wait until the node with this id has been left.
     deferred: Vec<(usize, Deferred<'a>)>,
+}
+
+/// How the type of a variable is known.
+#[derive(Clone, Copy)]
+enum Known<'a> {
+    /// Written at the binding, or the value is a struct literal.
+    Declared(&'a str),
+    /// The value is `T::new(..)`.
+    Constructed(&'a str),
 }
 
 enum Deferred<'a> {
@@ -291,7 +311,7 @@ impl<'a> Locals<'a> {
             "self_parameter" => {
                 let declared = node.child_by_field_name("type");
                 let type_name = declared.and_then(|declared| type_name(declared, source));
-                return self.bound.push(("self", type_name));
+                return self.bound.push(("self", type_name.map(Known::Declared)));
             }
             "parameter" | "closure_parameter" | "var_declaration" => "name",
             "let_declaration" | "let_condition" => "pattern",
@@ -301,18 +321,14 @@ impl<'a> Locals<'a> {
             return;
         };
         if pattern.kind() == "identifier" && node.kind() != "let_condition" {
-            let declared = node.child_by_field_name("type");
-            let type_name = match declared {
-                Some(declared) => type_name(declared, source),
+            let known = match node.child_by_field_name("type") {
+                Some(declared) => type_name(declared, source).map(Known::Declared),
                 None => node
                     .child_by_field_name("value")
                     .and_then(|value| constructed_type(value, source)),
             };
-            self.bound.extend(
-                source
-                    .get(pattern.byte_range())
-                    .map(|name| (name, type_name)),
-            );
+            self.bound
+                .extend(source.get(pattern.byte_range()).map(|name| (name, known)));
         } else {
             self.bind_pattern(pattern, source);
         }
@@ -326,7 +342,12 @@ impl<'a> Locals<'a> {
             _ => return Receiver::None,
         };
         match self.bound.iter().rev().find(|(bound, _)| *bound == name) {
-            Some((_, Some(type_name))) => Receiver::Typed((*type_name).to_string()),
+            Some((_, Some(Known::Declared(type_name)))) => {
+                Receiver::Typed((*type_name).to_string())
+            }
+            Some((_, Some(Known::Constructed(type_name)))) => {
+                Receiver::Constructed((*type_name).to_string())
+            }
             Some((_, None)) => Receiver::Untyped,
             None => Receiver::None,
         }
@@ -359,20 +380,26 @@ impl<'a> Locals<'a> {
 
 /// The type of `T { .. }` and of `T::new(..)`. Any other value has a type only
 /// the compiler knows.
-fn constructed_type<'a>(value: Node<'_>, source: &'a str) -> Option<&'a str> {
-    let path = match value.kind() {
-        "struct_expression" => source.get(value.child_by_field_name("name")?.byte_range())?,
+fn constructed_type<'a>(value: Node<'_>, source: &'a str) -> Option<Known<'a>> {
+    let (path, literal) = match value.kind() {
+        "struct_expression" => {
+            let name = value.child_by_field_name("name")?;
+            (source.get(name.byte_range())?, true)
+        }
         "call_expression" => {
             let callee = source.get(value.child_by_field_name("function")?.byte_range())?;
             match Callee::parse(callee)? {
-                Callee::Path(prefix, "new") => prefix,
+                Callee::Path(prefix, "new") => (prefix, false),
                 _ => return None,
             }
         }
         _ => return None,
     };
     let name = strip_turbofish(path.trim()).rsplit("::").next()?.trim();
-    (!name.is_empty() && name.chars().all(is_word)).then_some(name)
+    (!name.is_empty() && name.chars().all(is_word)).then_some(match literal {
+        true => Known::Declared(name),
+        false => Known::Constructed(name),
+    })
 }
 
 /// One `use` or `import` statement; the two keywords mean the same.
@@ -469,6 +496,10 @@ fn strip_comments(raw: &str) -> String {
         if depth == 0 && rest.starts_with("//") {
             rest = rest.find('\n').map_or("", |end| &rest[end..]);
         } else if rest.starts_with("/*") {
+            // A comment separates what stands on either side of it.
+            if depth == 0 {
+                out.push(' ');
+            }
             depth += 1;
             rest = &rest[2..];
         } else if depth > 0 && rest.starts_with("*/") {
@@ -621,13 +652,16 @@ pub(crate) struct Callable<'a> {
     pub(crate) qual_name: &'a str,
     pub(crate) kind: SymbolKind,
     pub(crate) public: bool,
+    /// The name of the type it says it returns.
+    pub(crate) returns: Option<&'a str>,
 }
 
 struct Module<'a> {
     functions: HashMap<&'a str, Vec<&'a Callable<'a>>>,
     imports: Vec<ModuleImport>,
     /// Every module the compiler would load for this one, itself included.
-    closure: OnceCell<HashSet<&'a str>>,
+    /// `None` when there are more than it can load.
+    closure: OnceCell<Option<HashSet<&'a str>>>,
 }
 
 struct ModuleImport {
@@ -637,8 +671,10 @@ struct ModuleImport {
     /// `None` when all public names come into scope.
     names: Option<Vec<String>>,
     public: bool,
-    /// `use a::*`, as opposed to `use a`.
+    /// `use a::*`
     glob: bool,
+    /// `use a::b`: the module `b`, or the item `b` of the module `a`.
+    plain: bool,
     /// The last segment of the specifier is an item of the target, not part of
     /// the module's path.
     item: bool,
@@ -718,6 +754,7 @@ impl<'a> CallScopes<'a> {
                         let target = resolve_import(files, path, &import.specifier);
                         let item = target.as_ref().and_then(|target| target.item.clone());
                         let glob = import.names == ImportedNames::All;
+                        let plain = import.names == ImportedNames::Path;
                         let names = match import.names {
                             ImportedNames::Listed(names) => Some(names),
                             ImportedNames::All => None,
@@ -735,6 +772,7 @@ impl<'a> CallScopes<'a> {
                         };
                         Some(ModuleImport {
                             glob,
+                            plain,
                             item: item.is_some(),
                             specifier: import.specifier,
                             target: target.map(|target| target.path),
@@ -783,7 +821,7 @@ impl<'a> CallScopes<'a> {
                 };
                 let type_name = prefix.rsplit("::").next().unwrap_or(prefix);
                 if let Some(method) = self.method_of(path, module, type_name, name) {
-                    return Some(method);
+                    return Some(method.iri);
                 }
                 // `use a::b` also allows `b::f()` and `a::b::f()`. After
                 // `use a::T`, `T::f()` can only be a method.
@@ -799,23 +837,34 @@ impl<'a> CallScopes<'a> {
             }
             Callee::Method(variable, name) => {
                 let type_name = match receiver {
-                    Receiver::Typed(type_name) if type_name != "Self" => type_name.as_str(),
+                    Receiver::Typed(type_name) | Receiver::Constructed(type_name)
+                        if type_name != "Self" =>
+                    {
+                        type_name.as_str()
+                    }
                     _ if variable == "self" => own_type?,
-                    Receiver::Typed(_) => own_type?,
+                    Receiver::Typed(_) | Receiver::Constructed(_) => own_type?,
                     Receiver::Untyped => return None,
                     // `State.get()` performs an operation of the effect `State`.
                     Receiver::None if variable.chars().all(is_word) => variable,
                     // The value of an expression: only the compiler knows its type.
                     Receiver::None => return None,
                 };
-                self.method_of(path, module, type_name, name)
+                if matches!(receiver, Receiver::Constructed(_)) {
+                    // `Factory::new()` may hand back a `Product`.
+                    let returns = self.method_of(path, module, type_name, "new")?.returns?;
+                    if returns != type_name && returns != "Self" {
+                        return None;
+                    }
+                }
+                Some(self.method_of(path, module, type_name, name)?.iri)
             }
         }
     }
 
     fn function(&self, module: &Module<'a>, name: &str) -> Option<&'a str> {
         if let Some(own) = module.functions.get(name) {
-            return only(own.iter().copied());
+            return Some(only(own.iter().copied())?.iri);
         }
         if !self.exported.contains(name) {
             return None;
@@ -828,26 +877,41 @@ impl<'a> CallScopes<'a> {
                 let own = target.functions.get(name).into_iter().flatten().copied();
                 Some(own.filter(|callable| callable.public))
             };
-            if listed().next().is_some() {
-                let mut found = Vec::new();
-                for import in listed() {
+            let named = listed().next().is_some();
+            let mut found = Vec::new();
+            for import in module.imports.iter() {
+                if import.lists(name) || (!named && import.glob) {
                     found.extend(declared(import)?);
                 }
-                return only(found);
             }
-            let globs = module.imports.iter().filter(|import| import.glob);
-            return only(globs.filter_map(declared).flatten());
+            return Some(only(found)?.iri);
         }
         if listed().next().is_some() {
             return self.supplied(listed(), name);
         }
-        // A whole-module import that leads outside the index is passed over:
-        // counting it would leave every call through such an import open.
+        // Among whole-module imports the first module that declares the name
+        // wins: `use a::*` before `use a`, each kind in the order written. A
+        // declaration beats a re-export wherever it stands. A module outside
+        // the index could be the one that wins, and `use gone::b` could name
+        // a module.
+        let globs = module.imports.iter().filter(|import| import.glob);
+        let plain = module
+            .imports
+            .iter()
+            .filter(|import| import.plain && (import.names.is_none() || import.target.is_none()));
+        for import in globs.chain(plain) {
+            let target = self.modules.get(import.target.as_deref()?)?;
+            let own = target.functions.get(name).into_iter().flatten().copied();
+            let mut declared = own.filter(|callable| callable.public).peekable();
+            if declared.peek().is_some() {
+                return Some(only(declared)?.iri);
+            }
+        }
         let whole = module
             .imports
             .iter()
             .filter(|import| import.names.is_none());
-        self.supplied(whole.filter(|import| import.target.is_some()), name)
+        self.supplied(whole, name)
     }
 
     /// The one function that `imports` bring in under `name`. An import that
@@ -862,7 +926,7 @@ impl<'a> CallScopes<'a> {
         for import in imports {
             found.extend(self.exports(import.target.as_deref()?, name)?);
         }
-        only(found)
+        Some(only(found)?.iri)
     }
 
     /// Public functions called `name` that importers of `path` can see, or
@@ -896,11 +960,9 @@ impl<'a> CallScopes<'a> {
                     pending.push(import.target.as_deref()?);
                 }
             } else {
-                pending.extend(
-                    public()
-                        .filter(|import| import.names.is_none())
-                        .filter_map(|import| import.target.as_deref()),
-                );
+                for import in public().filter(|import| import.names.is_none()) {
+                    pending.push(import.target.as_deref()?);
+                }
             }
         }
         Some(found)
@@ -914,9 +976,15 @@ impl<'a> CallScopes<'a> {
         module: &Module<'a>,
         type_name: &str,
         name: &str,
-    ) -> Option<&'a str> {
+    ) -> Option<&'a Callable<'a>> {
         // Most receivers are not a type of the repository.
         let of_type = self.methods.get(name)?.get(type_name)?;
+        // `use gone::{Circle}`: the type is declared outside the index, and a
+        // `Circle` found elsewhere is another type.
+        let mut imports = module.imports.iter();
+        if imports.any(|import| import.target.is_none() && import.lists(type_name)) {
+            return None;
+        }
         let closure = module.closure.get_or_init(|| {
             let mut loaded = HashSet::new();
             let mut pending = vec![path];
@@ -925,12 +993,16 @@ impl<'a> CallScopes<'a> {
                     continue;
                 };
                 if loaded.insert(*path) {
+                    if loaded.len() > MAX_LOADED_MODULES {
+                        return None;
+                    }
                     let imports = module.imports.iter();
                     pending.extend(imports.filter_map(|import| import.target.as_deref()));
                 }
             }
-            loaded
+            Some(loaded)
         });
+        let closure = closure.as_ref()?;
         only(
             of_type
                 .iter()
@@ -941,10 +1013,12 @@ impl<'a> CallScopes<'a> {
 }
 
 /// The one distinct candidate, if there is exactly one.
-fn only<'a>(candidates: impl IntoIterator<Item = &'a Callable<'a>>) -> Option<&'a str> {
-    let mut candidates = candidates.into_iter().map(|callable| callable.iri);
+fn only<'a>(candidates: impl IntoIterator<Item = &'a Callable<'a>>) -> Option<&'a Callable<'a>> {
+    let mut candidates = candidates.into_iter();
     let first = candidates.next()?;
-    candidates.all(|other| other == first).then_some(first)
+    candidates
+        .all(|other| other.iri == first.iri)
+        .then_some(first)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -959,7 +1033,7 @@ enum Callee<'a> {
 impl<'a> Callee<'a> {
     /// Reads the source text of the expression before the parenthesis.
     fn parse(expr: &'a str) -> Option<Self> {
-        let expr = strip_turbofish(expr.trim());
+        let expr = strip_turbofish(unwrap_parentheses(expr.trim()));
         let start = expr.rfind(|c: char| !is_word(c)).map_or(0, |at| {
             at + expr[at..].chars().next().map_or(0, char::len_utf8)
         });
@@ -976,6 +1050,22 @@ impl<'a> Callee<'a> {
             let receiver = before.strip_suffix('.')?;
             Some(Self::Method(receiver.trim_end(), name))
         }
+    }
+}
+
+/// `(f)()` calls `f`. `(s.f)()` calls what the field `f` holds and not a
+/// method, so it stays as written and names nothing.
+fn unwrap_parentheses(expr: &str) -> &str {
+    let mut inner = expr;
+    while let Some(next) = inner
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        inner = next.trim();
+    }
+    match inner.contains(['.', '(', ')']) {
+        true => expr,
+        false => inner,
     }
 }
 
@@ -1028,6 +1118,7 @@ mod tests {
             ("pub use a::b::*", "a::b", ImportedNames::All, true),
             ("pub(crate) use a", "a", ImportedNames::Path, true),
             ("use a::{b, c,}", "a", listed(&["b", "c"]), false),
+            ("use/* why */a::{b}", "a", listed(&["b"]), false),
             (
                 "use a::b::{\n    c, // why c\n    /* not /* d */ */\n    e\n}",
                 "a::b",
@@ -1154,15 +1245,24 @@ mod tests {
             ("x.f::<T, U>", Callee::Method("x", "f")),
             ("apply::<fn(f64) -> f64>", Callee::Function("apply")),
             ("V::<fn() -> T>::new", Callee::Path("V", "new")),
+            ("(f)", Callee::Function("f")),
+            ("(( a::f ))", Callee::Path("a", "f")),
         ] {
             assert_eq!(Callee::parse(expr), Some(expected), "{expr}");
         }
         assert_eq!(Callee::parse("(|x| x)"), None);
+        assert_eq!(
+            Callee::parse("(s.f)"),
+            None,
+            "a field that holds a function"
+        );
+        assert_eq!(Callee::parse("(f)(x)"), None);
         assert_eq!(Callee::parse("a.b()"), None);
     }
 
     /// Builds the scopes of a small program. Each callable is `Type::name` for
-    /// a method and starts with `pub ` if it is public.
+    /// a method, starts with `pub ` if it is public and ends with ` -> Type`
+    /// if it says what it returns.
     fn with_program<R>(
         program: &[(&str, &[&str], &[&str])],
         check: impl FnOnce(&CallScopes<'_>) -> R,
@@ -1174,7 +1274,7 @@ mod tests {
             .map(|(path, names, _)| {
                 names
                     .iter()
-                    .map(|name| format!("{path}#{}", name.trim_start_matches("pub ")))
+                    .map(|name| format!("{path}#{}", signature(name).0))
                     .collect()
             })
             .collect();
@@ -1186,7 +1286,7 @@ mod tests {
                     .iter()
                     .zip(iris)
                     .map(|(declared, iri)| {
-                        let qual_name = declared.trim_start_matches("pub ");
+                        let (qual_name, returns) = signature(declared);
                         Callable {
                             iri,
                             name: qual_name.rsplit("::").next().unwrap(),
@@ -1197,6 +1297,7 @@ mod tests {
                                 SymbolKind::Function
                             },
                             public: declared.starts_with("pub "),
+                            returns,
                         }
                     })
                     .collect()
@@ -1213,6 +1314,14 @@ mod tests {
         ))
     }
 
+    fn signature(declared: &str) -> (&str, Option<&str>) {
+        let declared = declared.trim_start_matches("pub ");
+        match declared.split_once(" -> ") {
+            Some((name, returns)) => (name, Some(returns)),
+            None => (declared, None),
+        }
+    }
+
     const FREE: &Receiver = &Receiver::None;
 
     #[test]
@@ -1227,12 +1336,18 @@ mod tests {
                     &["use a::{g}", "use a::*", "use b::*", "use a::hidden"],
                 ),
                 ("other.sio", &[], &[]),
+                ("c.sio", &["pub only_c", "pub h"], &[]),
+                ("plain.sio", &[], &["use c", "use a", "use b::*"]),
             ],
             |scopes| {
                 let call = |name| scopes.resolve("main.sio", Some("f"), name, FREE);
                 assert_eq!(call("f"), Some("main.sio#f"), "own declaration first");
                 assert_eq!(call("g"), Some("a.sio#g"), "a named import beats a glob");
-                assert_eq!(call("h"), None, "two globs disagree");
+                assert_eq!(call("h"), Some("a.sio#h"), "the first glob wins");
+                let plain = |name| scopes.resolve("plain.sio", None, name, FREE);
+                assert_eq!(plain("h"), Some("b.sio#h"), "a glob beats `use a`");
+                assert_eq!(plain("only_c"), Some("c.sio#only_c"));
+                assert_eq!(plain("f"), Some("b.sio#f"));
                 assert_eq!(call("hidden"), None, "private to a.sio");
                 assert_eq!(call("println"), None, "a builtin has no declaration");
                 assert_eq!(
@@ -1279,6 +1394,9 @@ mod tests {
             &[
                 ("a.sio", &["pub f", "pub g", "pub h"], &[]),
                 ("b.sio", &["pub k"], &[]),
+                ("open.sio", &[], &["pub use lost::*", "pub use a::*"]),
+                ("after.sio", &[], &["use gone::inner", "use b", "use a::*"]),
+                ("late.sio", &[], &["use open::*"]),
                 // `gone` and `lost` are not indexed.
                 ("facade.sio", &[], &["pub use gone::{h}", "pub use a::*"]),
                 (
@@ -1297,10 +1415,46 @@ mod tests {
             |scopes| {
                 let call = |name| scopes.resolve("main.sio", None, name, FREE);
                 assert_eq!(call("f"), None, "f is the one in `gone`, not the glob's");
-                assert_eq!(call("g"), Some("a.sio#g"), "an unknown glob is passed over");
+                assert_eq!(call("g"), Some("a.sio#g"), "`a` comes before `lost`");
+                assert_eq!(call("k"), None, "`lost` comes before `b` and may declare k");
+                assert_eq!(
+                    scopes.resolve("late.sio", None, "g", FREE),
+                    None,
+                    "`open` may hand on the g of `lost`"
+                );
                 assert_eq!(call("h"), None, "the facade hands on the h of `gone`");
                 assert_eq!(call("b::k"), Some("b.sio#k"));
                 assert_eq!(call("inner::k"), None);
+                let after = |name| scopes.resolve("after.sio", None, name, FREE);
+                assert_eq!(
+                    after("g"),
+                    Some("a.sio#g"),
+                    "a glob beats `use gone::inner`"
+                );
+                assert_eq!(after("k"), None, "`inner` may be a module that declares k");
+            },
+        );
+    }
+
+    #[test]
+    fn a_declaration_beats_a_re_export_wherever_it_stands() {
+        with_program(
+            &[
+                ("a.sio", &["pub f"], &[]),
+                ("b.sio", &["pub f", "pub g"], &[]),
+                ("c.sio", &["pub g"], &[]),
+                ("hands_on_b.sio", &[], &["pub use b::*"]),
+                ("hands_on_c.sio", &[], &["pub use c::*"]),
+                (
+                    "main.sio",
+                    &[],
+                    &["use hands_on_b::*", "use hands_on_c::*", "use a::*"],
+                ),
+            ],
+            |scopes| {
+                let call = |name| scopes.resolve("main.sio", None, name, FREE);
+                assert_eq!(call("f"), Some("a.sio#f"), "declared by a glob's module");
+                assert_eq!(call("g"), None, "two re-exports, and no rule measured");
             },
         );
     }
@@ -1384,6 +1538,80 @@ mod tests {
                 }
             },
         );
+    }
+
+    #[test]
+    fn a_constructor_types_its_variable_only_if_it_returns_the_type() {
+        with_program(
+            &[(
+                "main.sio",
+                &[
+                    "Factory::new -> Product",
+                    "Factory::run",
+                    "Product::run",
+                    "Shape::new -> Shape",
+                    "Shape::run",
+                    "Own::new -> Self",
+                    "Own::run",
+                    "Quiet::new",
+                    "Quiet::run",
+                ],
+                &[],
+            )],
+            |scopes| {
+                let run = |made: &str| {
+                    let receiver = Receiver::Constructed(made.to_string());
+                    scopes.resolve("main.sio", None, "x.run", &receiver)
+                };
+                assert_eq!(run("Factory"), None, "x is a Product");
+                assert_eq!(run("Shape"), Some("main.sio#Shape::run"));
+                assert_eq!(run("Own"), Some("main.sio#Own::run"));
+                assert_eq!(run("Quiet"), None, "new does not say what it returns");
+                assert_eq!(run("Gone"), None, "no such type here");
+            },
+        );
+    }
+
+    #[test]
+    fn a_type_imported_from_outside_the_index_has_no_methods_here() {
+        with_program(
+            &[
+                ("shapes.sio", &["Circle::area", "Square::area"], &[]),
+                ("main.sio", &[], &["use gone::{Circle}", "use shapes::*"]),
+            ],
+            |scopes| {
+                let area = |of: &str| {
+                    let receiver = Receiver::Typed(of.to_string());
+                    scopes.resolve("main.sio", None, "x.area", &receiver)
+                };
+                assert_eq!(area("Circle"), None, "the Circle of `gone`");
+                assert_eq!(area("Square"), Some("shapes.sio#Square::area"));
+            },
+        );
+    }
+
+    #[test]
+    fn a_program_larger_than_the_compiler_loads_has_no_method_edges() {
+        let count = MAX_LOADED_MODULES + 40;
+        let paths: Vec<String> = (0..count).map(|at| format!("m{at}.sio")).collect();
+        let imports: Vec<String> = (1..=count).map(|at| format!("use m{at}")).collect();
+        let imports: Vec<[&str; 1]> = imports.iter().map(|import| [import.as_str()]).collect();
+        let program: Vec<(&str, &[&str], &[&str])> = (0..count)
+            .map(|at| {
+                let callables: &[&str] = if at + 1 == count { &["T::size"] } else { &[] };
+                let imports: &[&str] = if at + 1 == count { &[] } else { &imports[at] };
+                (paths[at].as_str(), callables, imports)
+            })
+            .collect();
+        with_program(&program, |scopes| {
+            let size = |from: &str| {
+                let receiver = Receiver::Typed("T".to_string());
+                scopes.resolve(from, None, "x.size", &receiver)
+            };
+            let last = format!("m{}.sio#T::size", count - 1);
+            assert_eq!(size("m0.sio"), None, "a chain the compiler cannot load");
+            assert_eq!(size("m100.sio"), Some(last.as_str()));
+        });
     }
 
     #[test]

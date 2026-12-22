@@ -187,6 +187,8 @@ struct Definition {
     kind: SymbolKind,
     /// Declared `pub`. Only recorded for Sounio, whose call scoping needs it.
     public: bool,
+    /// The name of the declared result type. Only recorded for Sounio.
+    returns: Option<String>,
     start_line: usize,
     end_line: usize,
 }
@@ -746,6 +748,7 @@ fn build_graph_with_cache(
                     qual_name: &definition.qual_name,
                     kind: definition.kind,
                     public: definition.public,
+                    returns: definition.returns.as_deref(),
                 })
                 .collect();
             (file, callables)
@@ -1462,6 +1465,7 @@ fn parse_sql_file_graph(
                 qual_name: name,
                 kind: SymbolKind::Module,
                 public: false,
+                returns: None,
                 start_line: line,
                 end_line: line,
             })
@@ -1507,6 +1511,7 @@ fn parse_kotlin_file_graph(
                 qual_name: name,
                 kind,
                 public: false,
+                returns: None,
                 start_line: line,
                 end_line: line,
             })
@@ -1546,6 +1551,7 @@ fn parse_rdf_file_graph(
             qual_name,
             kind: symbol.kind,
             public: false,
+            returns: None,
             start_line: symbol.line,
             end_line: symbol.line,
         });
@@ -1755,6 +1761,10 @@ impl<'a> FileGraphWalker<'a> {
             qual_name,
             kind,
             public: self.language == SourceLanguage::Sounio && crate::sounio::is_public(node),
+            returns: (self.language == SourceLanguage::Sounio)
+                .then(|| crate::sounio::result_type(node, self.source))
+                .flatten()
+                .map(str::to_string),
             start_line,
             end_line,
         });
@@ -4031,6 +4041,11 @@ impl Square {
     pub fn area(self: &Square) -> f64 { self.side * self.side }
     pub fn count(self: &Square) -> i64 { 4 }
 }
+pub struct Mint { pub n: i64 }
+impl Mint {
+    pub fn new() -> Square { Square { side: 3.0 } }
+    pub fn count(self: &Mint) -> i64 { self.n }
+}
 extern \"C\" { fn malloc(make: i64) -> i64 }
 pub fn make() -> Circle { Circle { r: 1.0 } }
 pub fn remade() -> Circle { make() }
@@ -4063,9 +4078,14 @@ fn looped(s: Square) -> i64 {
     }
     total
 }
+fn minted() -> i64 {
+    let m = Mint::new()
+    m.count()
+}
+fn wrapped() -> f64 { (helper)(2.0) }
 fn main() -> i64 with IO {
-    print_f64(exported(helper(1.0)))
-    print_int(malloc(8) - malloc(8))
+    print_f64(exported(helper(1.0)) + wrapped())
+    print_int(malloc(8) - malloc(8) + minted())
     print_f64(typed(&remade(), Square { side: 2.0 }) + built() + chosen(None, Square { side: 2.0 }))
     looped(Square { side: 1.0 })
 }
@@ -4094,12 +4114,18 @@ fn main() -> i64 with IO {
                 ("main", "helper", app),
                 ("main", "looped", app),
                 ("main", "malloc", lib),
+                ("main", "minted", app),
                 ("main", "remade", lib),
                 ("main", "typed", app),
+                ("main", "wrapped", app),
+                // `Mint::new()` hands back a Square, so `m.count()` is not
+                // the method of Mint.
+                ("minted", "Mint::new", lib),
                 // The parameter `make` of `malloc` ends with its signature.
                 ("remade", "make", lib),
                 ("typed", "Circle::area", lib),
                 ("typed", "Square::area", lib),
+                ("wrapped", "helper", app),
             ]
         );
     }
