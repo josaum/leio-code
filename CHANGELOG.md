@@ -4,6 +4,8 @@ All notable changes to LEIO Code. Format follows [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+## [2.8.0] — 2026-12-22
+
 ### Added
 
 - Sounio (`.sio`) is a supported language. The index lists functions, types, effects, units, ontology classes and the other declarations; the code graph resolves imports and calls by the compiler's own module and binding rules, so an edge names the function the compiled program calls. A method call is linked only when the receiver's type is written in the source (a typed parameter, `let` or module-level variable, a struct literal, a `T::new(..)` declared to return `T`, `self`); a call the rules cannot decide stays unresolved. The grammar is in `crates/tree-sitter-sounio`.

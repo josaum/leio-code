@@ -5,7 +5,7 @@ license: MIT OR Apache-2.0
 compatibility: Requires ChatGPT Developer Mode or remote HTTP MCP connection to the LEIO Code Apps SDK server.
 metadata:
   author: leio-code
-  version: "2.7.3"
+  version: "2.8.0"
 ---
 
 # LEIO Code — Apps SDK (ChatGPT)
