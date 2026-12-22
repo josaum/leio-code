@@ -1418,6 +1418,7 @@ fn parse_file_graph(
         scopes: Vec::new(),
         owners: Vec::new(),
         locals: crate::sounio::Locals::default(),
+        import_statements: 0,
         definitions: Vec::new(),
         imports: Vec::new(),
         calls: Vec::new(),
@@ -1597,6 +1598,9 @@ struct FileGraphWalker<'a> {
     owners: Vec<String>,
     /// Variables in scope, for languages where they can hide a function.
     locals: crate::sounio::Locals<'a>,
+    /// How many import statements are open. Asking each string for its
+    /// ancestors instead costs a walk from the root of the tree per ancestor.
+    import_statements: usize,
     definitions: Vec<Definition>,
     imports: Vec<ImportEdge>,
     calls: Vec<CallEdge>,
@@ -1612,6 +1616,7 @@ struct Scope {
 struct OpenNode {
     scope: bool,
     owner: bool,
+    import_statement: bool,
     locals: Option<crate::sounio::Mark>,
 }
 
@@ -1656,9 +1661,13 @@ impl<'a> FileGraphWalker<'a> {
             });
         }
 
-        if let Some((import_raw, syntax_kind, module_specifiers, line)) =
-            string_literal_import(language, node, source)
-        {
+        // A string of a real import statement is recorded by `import_text`
+        // above; counting it here too would double the edge.
+        let string_import = match self.import_statements {
+            0 => string_literal_import(language, node, source),
+            _ => None,
+        };
+        if let Some((import_raw, syntax_kind, module_specifiers, line)) = string_import {
             self.imports.push(ImportEdge {
                 owner_iri: self.root_owner.to_string(),
                 raw: import_raw,
@@ -1689,6 +1698,7 @@ impl<'a> FileGraphWalker<'a> {
         let mut state = OpenNode {
             scope: false,
             owner: false,
+            import_statement: is_import_statement(language, node.kind()),
             locals: (is_sounio && crate::sounio::opens_block(node.kind()))
                 .then(|| self.locals.mark()),
         };
@@ -1713,10 +1723,16 @@ impl<'a> FileGraphWalker<'a> {
         if is_sounio {
             self.locals.enter(node, source);
         }
+        if state.import_statement {
+            self.import_statements += 1;
+        }
         state
     }
 
     fn leave(&mut self, node: Node<'_>, state: OpenNode) {
+        if state.import_statement {
+            self.import_statements -= 1;
+        }
         if state.owner {
             self.owners.pop();
         }
@@ -1878,12 +1894,6 @@ fn string_literal_import(
     if !is_string {
         return None;
     }
-    // Skip strings that are children of a real import/from/use statement —
-    // the regular `import_text` path already records them. Without this guard
-    // a normal `import { x } from "@/lib/auth"` would be double-counted.
-    if string_is_inside_import_statement(language, node) {
-        return None;
-    }
     let raw_text = node.utf8_text(source.as_bytes()).ok()?;
     let inner = unwrap_string_literal(raw_text)?;
     let inner = inner.trim();
@@ -1905,33 +1915,17 @@ fn string_literal_import(
     ))
 }
 
-/// Walk up a tree-sitter node's ancestry, returning true when one of the
-/// enclosing nodes is a real import-style statement (a Python `import` /
-/// `from ... import`, a TS/JS `import_statement`, or a Rust `use_declaration`).
-/// We use this to ensure normal import strings are not double-counted as
-/// "string-literal imports" when the synthetic-import scan runs.
-fn string_is_inside_import_statement(language: SourceLanguage, node: Node<'_>) -> bool {
-    let mut cursor = node.parent();
-    while let Some(parent) = cursor {
-        match language {
-            SourceLanguage::Python => {
-                if matches!(parent.kind(), "import_statement" | "import_from_statement") {
-                    return true;
-                }
-            }
-            SourceLanguage::JavaScript | SourceLanguage::TypeScript | SourceLanguage::Tsx => {
-                if matches!(parent.kind(), "import_statement" | "export_statement") {
-                    return true;
-                }
-            }
-            SourceLanguage::Rust if parent.kind() == "use_declaration" => {
-                return true;
-            }
-            _ => {}
+/// Whether the node is a real import-style statement, whose strings
+/// [`string_literal_import`] must leave to `import_text`: without that a
+/// normal `import { x } from "@/lib/auth"` would be counted twice.
+fn is_import_statement(language: SourceLanguage, kind: &str) -> bool {
+    match language {
+        SourceLanguage::Python => matches!(kind, "import_statement" | "import_from_statement"),
+        SourceLanguage::JavaScript | SourceLanguage::TypeScript | SourceLanguage::Tsx => {
+            matches!(kind, "import_statement" | "export_statement")
         }
-        cursor = parent.parent();
+        _ => false,
     }
-    false
 }
 
 /// Strip enclosing single, double, or backtick quotes (and any Python string
@@ -4659,6 +4653,36 @@ import os
                 .all(|edge| edge.syntax_kind != "string_literal_import"),
             "regular import strings should not be double-counted: {:?}",
             parsed.imports,
+        );
+    }
+
+    #[test]
+    fn a_string_is_an_import_only_outside_an_import_statement() {
+        let source = r#"
+import { login } from "./lib/auth";
+export { logout } from "./lib/session";
+const pages = { home: "./pages/home" };
+"#;
+        let parsed = parse_file_graph(
+            "web/routes.js",
+            SourceLanguage::JavaScript,
+            source,
+            "repo",
+            "rev1",
+        )
+        .expect("javascript graph should parse");
+
+        let from_strings: Vec<&str> = parsed
+            .imports
+            .iter()
+            .filter(|edge| edge.syntax_kind == "string_literal_import")
+            .flat_map(|edge| edge.module_specifiers.iter().map(String::as_str))
+            .collect();
+        assert_eq!(
+            from_strings,
+            ["./pages/home"],
+            "all imports: {:?}",
+            parsed.imports
         );
     }
 

@@ -2,7 +2,7 @@
 
 Point-in-time register of consciously accepted (`Deliberate / Prudent`) and discovered (`Inadvertent`) debt using Martin Fowler's Quadrant. `Deliberate / Reckless` debt is rejected. Every new `TODO(TD-NNN)` in code MUST map here.
 
-## Active Entries (`TD-001`–`TD-009`)
+## Active Entries (`TD-001`–`TD-010`)
 
 ### `TD-001` — Broken Relative Link in ICSE Paper (`papers/leio-code-icse/PAPER.md`)
 - **Status:** `Closed` (`2026-12-14` — updated `../../src/graph.rs` to `../../src/code_graph.rs`; `check_doc_links.py` now exits `0`)
@@ -92,4 +92,14 @@ Point-in-time register of consciously accepted (`Deliberate / Prudent`) and disc
 - **Affected Files:** `src/sounio.rs`, `crates/tree-sitter-sounio/grammar.js`
 - **Ongoing Cost:** Callers and impact queries under-report method calls in Sounio code; the edges that are reported are not affected.
 - **Repayment Trigger:** Field and return types in the receiver lookup (needs the declared types of struct fields and function results in `CallScopes`).
+- **Owner / Target Milestone:** `@josaum` · Milestone `M3`
+
+### `TD-010` — Callee Text Grows with the Square of a Call Chain
+- **Status:** `Open`
+- **Date / Ref:** `2026-12-22` · Review of the Sounio language support (`src/code_graph.rs`)
+- **Fowler Quadrant:** `Inadvertent / Prudent`
+- **Rationale:** `call_from_node` stores the whole source text of every callee, so a chain `a.f().f()…` of N calls stores about N²/2 bytes: 40 KB of JavaScript (10,000 calls) peaks at 1.25 GB and writes a 200 MB `parsed-files.json`; 80 KB needs 4.2 GB. `reference_name` has a cost of the same shape for `f()()()` (4,000 calls take 6.4 s). Both are as old as the call records; the previous release overflowed the stack on such a file before reaching them, and the walker's own stack now lets it run. Cutting the stored text needs a marker the Sounio resolver treats as unresolved (a bare tail can read as another callee), a different callsite identity for cut callees, and a bump of both graph versions.
+- **Affected Files:** `src/code_graph.rs`
+- **Ongoing Cost:** One generated or minified file with a very long call chain can exhaust memory during `export code-graph`. In the Sounio repository (13,950 files) the worst file stores 7.6 times its size in callee text.
+- **Repayment Trigger:** The first export that runs out of memory on real code, or the next change to the stored call record.
 - **Owner / Target Milestone:** `@josaum` · Milestone `M3`
