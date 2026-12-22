@@ -266,11 +266,9 @@ impl<'a> Locals<'a> {
                 }
             }
             // The variables of `if let` are not in scope in the `else` branch.
+            // Nothing else in a condition binds a variable that outlives it.
             "if_expression" => {
-                let binds = node
-                    .child_by_field_name("condition")
-                    .is_some_and(|condition| condition.kind() == "let_condition");
-                if let (true, Some(body)) = (binds, node.child_by_field_name("consequence")) {
+                if let Some(body) = node.child_by_field_name("consequence") {
                     self.deferred
                         .push((body.id(), Deferred::Forget(self.bound.len())));
                 }
@@ -655,7 +653,6 @@ impl ModuleImport {
 }
 
 struct Method<'a> {
-    type_name: &'a str,
     module: &'a str,
     callable: &'a Callable<'a>,
 }
@@ -670,7 +667,8 @@ struct Method<'a> {
 /// "stop looking".
 pub(crate) struct CallScopes<'a> {
     modules: HashMap<&'a str, Module<'a>>,
-    methods: HashMap<&'a str, Vec<Method<'a>>>,
+    /// Methods by name, then by the type they belong to.
+    methods: HashMap<&'a str, HashMap<&'a str, Vec<Method<'a>>>>,
     /// Names of the functions some module exports. Most calls name a builtin
     /// or a local helper, and need no walk through the imports.
     exported: HashSet<&'a str>,
@@ -683,7 +681,7 @@ impl<'a> CallScopes<'a> {
         files: &BTreeSet<String>,
         modules: impl IntoIterator<Item = (&'a str, &'a [Callable<'a>], Vec<&'a str>)>,
     ) -> Self {
-        let mut methods: HashMap<_, Vec<_>> = HashMap::new();
+        let mut methods: HashMap<_, HashMap<_, Vec<_>>> = HashMap::new();
         let mut exported = HashSet::new();
         let modules = modules
             .into_iter()
@@ -703,8 +701,8 @@ impl<'a> CallScopes<'a> {
                                 .strip_suffix(callable.name)
                                 .and_then(|scope| scope.strip_suffix("::"));
                             if let Some(type_name) = scope {
-                                methods.entry(callable.name).or_default().push(Method {
-                                    type_name,
+                                let named = methods.entry(callable.name).or_default();
+                                named.entry(type_name).or_default().push(Method {
                                     module: path,
                                     callable,
                                 });
@@ -824,21 +822,21 @@ impl<'a> CallScopes<'a> {
         }
         let listed = || module.imports.iter().filter(|import| import.lists(name));
         if INTERCEPTED_BUILTINS.contains(&name) {
-            let declared = |imports: &mut dyn Iterator<Item = &ModuleImport>| -> Vec<_> {
-                imports
-                    .filter_map(|import| self.modules.get(import.target.as_deref()?))
-                    .flat_map(|target| target.functions.get(name).into_iter().flatten())
-                    .copied()
-                    .filter(|callable| callable.public)
-                    .collect()
+            // Only the module that declares the function can hand it on.
+            let declared = |import: &ModuleImport| {
+                let target = self.modules.get(import.target.as_deref()?)?;
+                let own = target.functions.get(name).into_iter().flatten().copied();
+                Some(own.filter(|callable| callable.public))
             };
-            let named = declared(&mut listed());
-            return match named.is_empty() {
-                false => only(named),
-                true => only(declared(
-                    &mut module.imports.iter().filter(|import| import.glob),
-                )),
-            };
+            if listed().next().is_some() {
+                let mut found = Vec::new();
+                for import in listed() {
+                    found.extend(declared(import)?);
+                }
+                return only(found);
+            }
+            let globs = module.imports.iter().filter(|import| import.glob);
+            return only(globs.filter_map(declared).flatten());
         }
         if listed().next().is_some() {
             return self.supplied(listed(), name);
@@ -917,14 +915,8 @@ impl<'a> CallScopes<'a> {
         type_name: &str,
         name: &str,
     ) -> Option<&'a str> {
-        let mut of_type = self
-            .methods
-            .get(name)?
-            .iter()
-            .filter(|method| method.type_name == type_name)
-            .peekable();
         // Most receivers are not a type of the repository.
-        of_type.peek()?;
+        let of_type = self.methods.get(name)?.get(type_name)?;
         let closure = module.closure.get_or_init(|| {
             let mut loaded = HashSet::new();
             let mut pending = vec![path];
@@ -941,6 +933,7 @@ impl<'a> CallScopes<'a> {
         });
         only(
             of_type
+                .iter()
                 .filter(|method| closure.contains(method.module))
                 .map(|method| method.callable),
         )
@@ -1352,6 +1345,43 @@ mod tests {
                 assert_eq!(call("indirect.sio", "cbrt"), Some("pure.sio#cbrt"));
                 assert_eq!(call("whole.sio", "sqrt"), None, "the builtin");
                 assert_eq!(call("whole.sio", "cbrt"), Some("pure.sio#cbrt"));
+            },
+        );
+    }
+
+    #[test]
+    fn a_named_import_of_a_builtin_name_settles_the_call() {
+        with_program(
+            &[
+                ("pure.sio", &["pub sqrt"], &[]),
+                ("facade.sio", &[], &["pub use pure::{sqrt}"]),
+                // `gone` is not indexed.
+                ("unknown.sio", &[], &["use gone::{sqrt}", "use pure::*"]),
+                ("both.sio", &[], &["use gone::{sqrt}", "use pure::{sqrt}"]),
+                ("through.sio", &[], &["use facade::{sqrt}", "use pure::*"]),
+            ],
+            |scopes| {
+                for path in ["unknown.sio", "both.sio", "through.sio"] {
+                    assert_eq!(scopes.resolve(path, None, "sqrt", FREE), None, "{path}");
+                }
+            },
+        );
+    }
+
+    /// As the compiler does: `souc run` prints the result of `a.sio`'s `f`.
+    #[test]
+    fn a_path_that_ends_in_no_module_imports_from_the_module_before() {
+        with_program(
+            &[
+                ("a.sio", &["pub f"], &[]),
+                ("glob.sio", &[], &["use a::Color::*"]),
+                ("named.sio", &[], &["use a::missing::{f}"]),
+            ],
+            |scopes| {
+                for path in ["glob.sio", "named.sio"] {
+                    let found = scopes.resolve(path, None, "f", FREE);
+                    assert_eq!(found, Some("a.sio#f"), "{path}");
+                }
             },
         );
     }
