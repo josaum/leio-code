@@ -1115,16 +1115,27 @@ impl<'a> CallScopes<'a> {
             // A module outside the index may declare it, and then it decides.
             ([], false) => None,
             // Of several globs the compiler takes the one whose module it
-            // loaded first, and refuses the program when none of them is the
-            // first of all. Where the program starts, the imports are loaded
+            // loaded first, and refuses the program when the first of all is
+            // none of them. Where the program starts, the imports are loaded
             // in the order written.
             _ if self.imported.contains(path) => None,
-            _ => module.imports.iter().find_map(|import| {
-                let target = import.target.as_deref();
-                let glob = globs.iter().find(|(module, _)| Some(*module) == target);
-                let unknown = target.is_none() && outside.contains(&import.specifier.as_str());
-                (glob.is_some() || unknown).then_some(glob.map(|(_, declared)| *declared))
-            })?,
+            _ => {
+                let first = module.imports.iter().find_map(|import| {
+                    let target = import.target.as_deref();
+                    let glob = globs.iter().find(|(module, _)| Some(*module) == target);
+                    let unknown = target.is_none() && outside.contains(&import.specifier.as_str());
+                    (glob.is_some() || unknown).then_some(glob.map(|(_, declared)| *declared))
+                })??;
+                let order = &self.program(path, module)?.order;
+                let mut loaded = None;
+                for module in order.iter().flatten() {
+                    loaded = self.declared(module, name)?;
+                    if loaded.is_some() {
+                        break;
+                    }
+                }
+                (loaded?.iri == first.iri).then_some(first)
+            }
         }
     }
 
@@ -1136,9 +1147,10 @@ impl<'a> CallScopes<'a> {
         qualifier: &str,
         name: &str,
     ) -> Option<&'a str> {
-        // `lib::meet(..)` is answered by the lowering like `meet(..)`; only a
-        // method of that name runs, and the caller has looked for one.
-        if LOWERED_CALLS.contains(&name) {
+        // `lib::meet(..)` is answered by the lowering like `meet(..)`, and the
+        // compiler refuses `lib::sqrt(..)`. Only a method of such a name runs,
+        // and the caller has looked for one.
+        if LOWERED_CALLS.contains(&name) || INTERCEPTED_BUILTINS.contains(&name) {
             return None;
         }
         // After `use a::T`, `T::f()` can only be a method.
@@ -1887,12 +1899,19 @@ mod tests {
                 ("b.sio", &["pub f", "pub from_b"], &["pub use a::*"]),
                 // `f()` printed 1: a is loaded first, for `g`.
                 ("main.sio", &[], &["use a::{g}", "use b"]),
+                // Refused by the compiler: c's `f` is loaded first, and
+                // neither glob names c.
+                ("c.sio", &["pub f"], &[]),
+                ("refused.sio", &[], &["use c", "use a::*", "use b::*"]),
+                ("accepted.sio", &[], &["use b::*", "use a::*"]),
             ],
             |scopes| {
                 let call = |path, name| scopes.resolve(path, None, name, FREE);
                 assert_eq!(call("main.sio", "f"), Some("a.sio#f"));
                 assert_eq!(call("main.sio", "b::from_b"), Some("b.sio#from_b"));
                 assert_eq!(call("b.sio", "f"), Some("b.sio#f"), "its own");
+                assert_eq!(call("refused.sio", "f"), None);
+                assert_eq!(call("accepted.sio", "f"), Some("b.sio#f"), "loaded first");
             },
         );
     }
@@ -2067,6 +2086,10 @@ mod tests {
             ],
             |scopes| {
                 let call = |path, name| scopes.resolve(path, None, name, FREE);
+                // The compiler refuses both with E266.
+                assert_eq!(call("whole.sio", "pure::sqrt"), None);
+                assert_eq!(call("indirect.sio", "facade::sqrt"), None);
+                assert_eq!(call("whole.sio", "pure::cbrt"), Some("pure.sio#cbrt"));
                 assert_eq!(call("pure.sio", "log"), Some("pure.sio#log"));
                 assert_eq!(call("direct.sio", "sqrt"), Some("pure.sio#sqrt"));
                 assert_eq!(call("direct.sio", "exp"), Some("other.sio#exp"));
