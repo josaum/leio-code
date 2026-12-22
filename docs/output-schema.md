@@ -802,7 +802,7 @@ incidence-builder contract and the design rationale.
 |---|---|---|
 | `graph.nq` | N-Quads | RDF graph: stable `symbol` URNs, revision-keyed `symbol-occurrence` URNs; predicates include `rdf:type`, `prov:specializationOf`, `containsSymbol`, `importsPath`, `callsName`, and resolved `calls` edges. Default vocabulary `https://example.local/leio/code#`; override with `LEIO_CODE_RDF_NAMESPACE` or `[rdf] namespace`. |
 | `query-cache.json` | JSON | flat `CodeGraphQueryCache` for `crate::graph_query` hot-path lookup (see `src/code_graph.rs`): `symbols{}`, `files{}`, `file_imports{}`, `callers_by_symbol{}`, `callees_by_symbol{}`, `callsites_by_symbol{}`, `file_symbols{}`, plus name/qual-name reverse indexes. Keyed on `revision`. |
-| `manifest.json` | JSON | `version: 6`, `query_cache_version: 11`, `repo_root`, `indexed_at`, `exported_at`, `revision`, `graph_iri` (e.g. `urn:leio:graph:code:<repo>:<revision>`), file/symbol/occurrence/import/call counts, `language_counts{}`, `parse_warning_count`, `source_fingerprint` (sha256 over file path+mtime+language tuples), `code_namespace`. |
+| `manifest.json` | JSON | `version: 7`, `query_cache_version: 12`, `repo_root`, `indexed_at`, `exported_at`, `revision`, `graph_iri` (e.g. `urn:leio:graph:code:<repo>:<revision>`), file/symbol/occurrence/import/call counts, `language_counts{}`, `parse_warning_count`, `source_fingerprint` (sha256 over file path+mtime+language tuples), `code_namespace`. |
 
 Languages parsed: Rust, Python, JavaScript, TypeScript, TSX, C#, Razor, Go, C,
 C++, Bash, Java, Kotlin, HTML, CSS, Swift, SQL, RDF, and Sounio. Files in other
@@ -810,17 +810,25 @@ languages are skipped.
 
 A `calls` edge means the callee resolved to one definition. For most languages
 that is the only callable of that name in the repository. For Sounio it is the
-one the compiler's scoping rules reach from the calling file: its own functions,
-then named imports, then whole-module imports in the order written (the first
-module that declares the name wins), following `pub use`. A method call
-resolves through the type of its receiver, and only when the source states that
-type: a typed parameter or `let`, a module-level variable with a written type,
-a struct literal, a `T::new(..)` declared to return `T`, or `self`. A name
-bound by a `match` arm, an `if let` or a `for` hides an outer variable or
-function of that name until the block around it ends, as it does in the
-compiler's lowering. Calls to builtins, to private functions of other files, on values whose
-type only the compiler knows, through imports of files outside the index, and
-to names that stay ambiguous keep only their `callsName` literal.
+function the compiled program calls. The compiler keeps one function per name
+for a whole program, the one it loaded first, and lets a file's own imports
+choose another: the file's own function, then an import that names the
+function (followed through `pub use`), then a `use m::*` of a module that
+declares it. A call none of these decides means the first function of that
+name the program loads. That is known in a file no other file imports, where
+the program starts, and elsewhere when only one file declares the name;
+otherwise the call stays unresolved. `q::f()` goes through the import called
+`q`. A method call resolves through the type of its receiver, and only when
+the source states that type: a typed parameter or `let`, a module-level
+variable with a written type, a struct literal, a `T::new(..)` declared to
+return `T`, or `self`. A name bound by a `match` arm, an `if let` or a `for`
+hides an outer variable or function of that name until the block around it
+ends, as it does in the compiler's lowering. Calls to builtins, to names the
+compiler answers itself (`meet`, `covariance_of`, `Some` and the like, even
+when a function is declared under that name), to private functions of other
+files, on values whose type only the compiler knows, through imports of files
+outside the index, and to names that stay ambiguous keep only their
+`callsName` literal.
 
 **Envelope (excerpt):**
 

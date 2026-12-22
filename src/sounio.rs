@@ -9,7 +9,7 @@
 //! A module is a file. Its `module a::b` header names it for readers and has no
 //! effect on lookup.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,23 @@ const INTRINSIC_METHODS: [(&str, &[&str]); 2] = [
 /// The compiler loads at most this many modules for one program: its module
 /// graph saturates there (`node_count >= 256` in `module_frontend.sio`).
 const MAX_LOADED_MODULES: usize = 256;
+
+/// Calls the compiler's lowering always answers itself. A function declared
+/// under one of these names is accepted and never runs; `str_slice` is taken
+/// over only with three arguments, which a callee's text does not show.
+const LOWERED_CALLS: [&str; 11] = [
+    "Some",
+    "birge_of",
+    "covariance_of",
+    "en_of",
+    "f128_from_limbs",
+    "f128_to_hi",
+    "f128_to_lo",
+    "meet",
+    "meet_birge",
+    "neff_of",
+    "str_slice",
+];
 
 /// Names the compiler answers itself (`bsh_name_is_intercepted_builtin` in
 /// `private_fn_identity.sio`). A call reaches a user function of such a name
@@ -178,7 +195,12 @@ pub(crate) fn stated_type<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str
         "let_item" | "var_item" | "const_item" => "type",
         _ => "return_type",
     };
-    type_name(node.child_by_field_name(field)?, source)
+    let declared = node.child_by_field_name(field)?;
+    // `LIMIT.bits()` on a module-level number calls a function `bits`.
+    if field == "type" && is_primitive(declared) {
+        return None;
+    }
+    type_name(declared, source)
 }
 
 /// Whether a glob import of the module brings a declaration into scope.
@@ -322,28 +344,6 @@ impl<'a> Locals<'a> {
                     let name = parameter.child_by_field_name("name");
                     self.generics
                         .extend(name.and_then(|name| source.get(name.byte_range())));
-                }
-            }
-            // `impl Stack<T>` declares `T`; there is no `impl<T>`. A type
-            // argument that is a real type is taken for a parameter too, which
-            // only leaves a call open.
-            "impl_item" => {
-                let types = ["type", "trait"].map(|field| node.child_by_field_name(field));
-                let mut pending: Vec<(Node<'_>, bool)> = types
-                    .into_iter()
-                    .flatten()
-                    .map(|node| (node, false))
-                    .collect();
-                while let Some((node, argument)) = pending.pop() {
-                    if argument && node.kind() == "type_identifier" {
-                        self.generics.extend(source.get(node.byte_range()));
-                    }
-                    let arguments = node.child_by_field_name("type_arguments");
-                    let mut cursor = node.walk();
-                    pending.extend(
-                        node.named_children(&mut cursor)
-                            .map(|child| (child, argument || Some(child) == arguments)),
-                    );
                 }
             }
             _ => {}
@@ -775,32 +775,51 @@ struct Module<'a> {
     /// Module-level variables and constants, with the type they state.
     globals: HashMap<&'a str, Option<&'a str>>,
     imports: Vec<ModuleImport>,
-    /// Every module the compiler would load for this one, itself included.
-    /// `None` when there are more than it can load.
-    closure: OnceCell<Option<HashSet<&'a str>>>,
+    /// The imports that name an item, by their place in `imports`.
+    naming: HashMap<String, Vec<usize>>,
+    /// What the compiler loads for a program that starts in this module.
+    /// `None` when that is more than it can load.
+    program: OnceCell<Option<Program<'a>>>,
+    /// What a bare name called in this module was found to mean.
+    bare: RefCell<HashMap<String, Option<&'a str>>>,
+}
+
+impl Module<'_> {
+    /// The imports that name `item`, in the order written.
+    fn naming(&self, item: &str) -> impl Iterator<Item = &ModuleImport> {
+        let places = self.naming.get(item).map(Vec::as_slice).unwrap_or_default();
+        places.iter().map(|place| &self.imports[*place])
+    }
+}
+
+/// The modules of one program.
+struct Program<'a> {
+    /// In the order the compiler loads them: the module the program starts
+    /// in, its imports as written, then theirs. `None` stands for a module
+    /// outside the index.
+    order: Vec<Option<&'a str>>,
+    loaded: HashSet<&'a str>,
 }
 
 struct ModuleImport {
     specifier: String,
     /// `None` when the module is not in the index.
     target: Option<String>,
-    /// `None` when all public names come into scope.
-    names: Option<Vec<String>>,
     public: bool,
     /// `use a::*`
     glob: bool,
-    /// `use a::b`: the module `b`, or the item `b` of the module `a`.
-    plain: bool,
-    /// The last segment of the specifier is an item of the target, not part of
-    /// the module's path.
+    /// `use a::b` where `b` is a module, or cannot be told from one.
+    whole: bool,
+    /// `use a::b` where `b` is an item of the module `a`.
     item: bool,
 }
 
 impl ModuleImport {
-    fn lists(&self, name: &str) -> bool {
-        self.names
-            .as_ref()
-            .is_some_and(|names| names.iter().any(|listed| listed == name))
+    /// Whether `q::f()` goes through this import. `use a::b` allows `b::f()`
+    /// and `a::b::f()` and nothing between.
+    fn qualifies(&self, qualifier: &str) -> bool {
+        self.specifier == qualifier
+            || (!qualifier.contains("::") && self.specifier.rsplit("::").next() == Some(qualifier))
     }
 }
 
@@ -809,21 +828,29 @@ struct Method<'a> {
     callable: &'a Callable<'a>,
 }
 
-/// Resolves calls the way the compiler scopes names: the module's own
-/// declarations, then explicit imports, then whole-module imports, following
-/// `pub use` only. A method is found through the type of its receiver.
+/// Resolves calls the way the compiler binds names
+/// (`self-hosted/compiler/private_fn_identity.sio`). It keeps one function
+/// per name for a whole program, the one it loaded first, and settles a
+/// module's use of a name others declare too by that module's own imports:
+/// its own declaration, then an import that names the function, then a glob
+/// of a module that declares it. Any other use means the first one loaded,
+/// which is known only where the program is: in a module that no other
+/// imports. A method is found through the type of its receiver.
 ///
-/// A name with several candidates at the deciding step stays unresolved, and so
-/// does a call whose answer lies in a module outside the index or in a type
-/// only the compiler knows. A missing edge says "look here"; a wrong one says
-/// "stop looking".
+/// A call stays unresolved when these rules do not decide it, when the answer
+/// may lie in a module outside the index, or in a type only the compiler
+/// knows. A missing edge says "look here"; a wrong one says "stop looking".
 pub(crate) struct CallScopes<'a> {
     modules: HashMap<&'a str, Module<'a>>,
     /// Methods by name, then by the type they belong to.
     methods: HashMap<&'a str, HashMap<&'a str, Vec<Method<'a>>>>,
-    /// Names of the functions some module exports. Most calls name a builtin
-    /// or a local helper, and need no walk through the imports.
-    exported: HashSet<&'a str>,
+    /// The functions some module exports, each with the one module that does
+    /// (`None` when several do). Most calls name a builtin or a local helper,
+    /// and need no walk through the imports.
+    exported: HashMap<&'a str, Option<&'a str>>,
+    /// The modules that another module imports. One that none imports starts
+    /// a program of its own.
+    imported: HashSet<&'a str>,
 }
 
 impl<'a> CallScopes<'a> {
@@ -834,8 +861,8 @@ impl<'a> CallScopes<'a> {
         modules: impl IntoIterator<Item = (&'a str, &'a [Callable<'a>], Vec<&'a str>)>,
     ) -> Self {
         let mut methods: HashMap<_, HashMap<_, Vec<_>>> = HashMap::new();
-        let mut exported = HashSet::new();
-        let modules = modules
+        let mut exported: HashMap<&str, Option<&str>> = HashMap::new();
+        let modules: HashMap<_, _> = modules
             .into_iter()
             .map(|(path, callables, imports)| {
                 let mut functions: HashMap<_, Vec<_>> = HashMap::new();
@@ -848,7 +875,10 @@ impl<'a> CallScopes<'a> {
                         SymbolKind::Function => {
                             functions.entry(callable.name).or_default().push(callable);
                             if callable.public {
-                                exported.insert(callable.name);
+                                let sole = exported.entry(callable.name).or_insert(Some(path));
+                                if *sole != Some(path) {
+                                    *sole = None;
+                                }
                             }
                         }
                         SymbolKind::Method => {
@@ -867,53 +897,65 @@ impl<'a> CallScopes<'a> {
                         _ => {}
                     }
                 }
-                let imports = imports
-                    .into_iter()
-                    .filter_map(|raw| {
-                        let import = Import::parse(raw)?;
-                        let target = resolve_import(files, path, &import.specifier);
-                        let item = target.as_ref().and_then(|target| target.item.clone());
-                        let glob = import.names == ImportedNames::All;
-                        let plain = import.names == ImportedNames::Path;
-                        let names = match import.names {
-                            ImportedNames::Listed(names) => Some(names),
-                            ImportedNames::All => None,
-                            // `use a::b` with no module b imports the item b.
-                            // Without the module it is not known which it is,
-                            // so `b` counts as named either way.
-                            ImportedNames::Path if target.is_some() => {
-                                item.clone().map(|item| vec![item])
-                            }
-                            ImportedNames::Path => import
-                                .specifier
-                                .rsplit("::")
-                                .next()
-                                .map(|last| vec![last.to_string()]),
-                        };
-                        Some(ModuleImport {
-                            glob,
-                            plain,
-                            item: item.is_some(),
-                            specifier: import.specifier,
-                            target: target.map(|target| target.path),
-                            names,
-                            public: import.public,
-                        })
-                    })
-                    .collect();
+                let mut naming: HashMap<String, Vec<usize>> = HashMap::new();
+                let mut resolved = Vec::new();
+                for import in imports.into_iter().filter_map(Import::parse) {
+                    let target = resolve_import(files, path, &import.specifier);
+                    let item = target.as_ref().and_then(|target| target.item.clone());
+                    let path_form = import.names == ImportedNames::Path;
+                    let glob = import.names == ImportedNames::All;
+                    let names = match import.names {
+                        ImportedNames::Listed(names) => names,
+                        ImportedNames::All => Vec::new(),
+                        // `use a::b` with no module b imports the item b.
+                        // Without the module it is not known which it is,
+                        // so `b` counts as named either way.
+                        ImportedNames::Path if target.is_some() => Vec::from_iter(item.clone()),
+                        ImportedNames::Path => {
+                            let last = import.specifier.rsplit("::").next();
+                            Vec::from_iter(last.map(str::to_string))
+                        }
+                    };
+                    for name in names {
+                        naming.entry(name).or_default().push(resolved.len());
+                    }
+                    resolved.push(ModuleImport {
+                        glob,
+                        whole: path_form && item.is_none(),
+                        item: item.is_some(),
+                        specifier: import.specifier,
+                        target: target.map(|target| target.path),
+                        public: import.public,
+                    });
+                }
                 let module = Module {
                     functions,
                     globals,
-                    imports,
-                    closure: OnceCell::new(),
+                    imports: resolved,
+                    naming,
+                    program: OnceCell::new(),
+                    bare: RefCell::default(),
                 };
                 (path, module)
             })
             .collect();
+        let mut imported = HashSet::new();
+        for (path, module) in &modules {
+            let targets = module
+                .imports
+                .iter()
+                .filter_map(|import| import.target.as_deref());
+            for (target, _) in targets.filter_map(|target| modules.get_key_value(target)) {
+                if target != path {
+                    imported.insert(*target);
+                }
+            }
+        }
         Self {
             modules,
             methods,
             exported,
+            imported,
         }
     }
 
@@ -927,12 +969,13 @@ impl<'a> CallScopes<'a> {
         callee: &str,
         receiver: &Receiver,
     ) -> Option<&'a str> {
-        let module = self.modules.get(path)?;
+        let (path, module) = self.modules.get_key_value(path)?;
+        let path = *path;
         let own_type = owner_qual_name.and_then(|name| Some(name.rsplit_once("::")?.0));
         match Callee::parse(callee)? {
             // A variable holds a closure or a function passed in.
             Callee::Function(name) => match receiver {
-                Receiver::None => self.function(module, name),
+                Receiver::None => self.function(path, module, name),
                 _ => None,
             },
             Callee::Path(prefix, name) => {
@@ -944,17 +987,7 @@ impl<'a> CallScopes<'a> {
                 if let Some(method) = self.method_of(path, module, type_name, name) {
                     return Some(method.iri);
                 }
-                // `use a::b` also allows `b::f()` and `a::b::f()`. After
-                // `use a::T`, `T::f()` can only be a method.
-                let named = module.imports.iter().filter(|import| {
-                    !import.item
-                        && (import.specifier == prefix
-                            || import
-                                .specifier
-                                .strip_suffix(prefix)
-                                .is_some_and(|rest| rest.ends_with("::")))
-                });
-                self.supplied(named, name)
+                self.qualified(path, module, prefix, name)
             }
             Callee::Method(variable, name) => {
                 let type_name = match receiver {
@@ -989,7 +1022,8 @@ impl<'a> CallScopes<'a> {
                         }
                     }
                     Receiver::Loose(_)
-                        if module.functions.contains_key(name) || self.exported.contains(name) =>
+                        if module.functions.contains_key(name)
+                            || self.exported.contains_key(name) =>
                     {
                         return None;
                     }
@@ -1000,117 +1034,283 @@ impl<'a> CallScopes<'a> {
         }
     }
 
-    fn function(&self, module: &Module<'a>, name: &str) -> Option<&'a str> {
+    fn function(&self, path: &'a str, module: &Module<'a>, name: &str) -> Option<&'a str> {
+        if LOWERED_CALLS.contains(&name) {
+            return None;
+        }
         if let Some(own) = module.functions.get(name) {
             return Some(only(own.iter().copied())?.iri);
         }
-        if !self.exported.contains(name) {
+        if !self.exported.contains_key(name) {
             return None;
         }
-        let listed = || module.imports.iter().filter(|import| import.lists(name));
-        if INTERCEPTED_BUILTINS.contains(&name) {
-            // Only the module that declares the function can hand it on.
-            let declared = |import: &ModuleImport| {
-                let target = self.modules.get(import.target.as_deref()?)?;
-                let own = target.functions.get(name).into_iter().flatten().copied();
-                Some(own.filter(|callable| callable.public))
-            };
-            let named = listed().next().is_some();
-            let mut found = Vec::new();
-            for import in module.imports.iter() {
-                if import.lists(name) || (!named && import.glob) {
-                    found.extend(declared(import)?);
-                }
-            }
-            return Some(only(found)?.iri);
+        if let Some(known) = module.bare.borrow().get(name) {
+            return *known;
         }
-        if listed().next().is_some() {
-            return self.supplied(listed(), name);
-        }
-        // Among whole-module imports the first module that declares the name
-        // wins: `use a::*` before `use a`, each kind in the order written. A
-        // declaration beats a re-export wherever it stands. A module outside
-        // the index could be the one that wins, and `use gone::b` could name
-        // a module.
-        let globs = module.imports.iter().filter(|import| import.glob);
-        let plain = module
-            .imports
-            .iter()
-            .filter(|import| import.plain && (import.names.is_none() || import.target.is_none()));
-        for import in globs.chain(plain) {
-            let target = self.modules.get(import.target.as_deref()?)?;
-            let own = target.functions.get(name).into_iter().flatten().copied();
-            let mut declared = own.filter(|callable| callable.public).peekable();
-            if declared.peek().is_some() {
-                return Some(only(declared)?.iri);
-            }
-        }
-        let whole = module
-            .imports
-            .iter()
-            .filter(|import| import.names.is_none());
-        self.supplied(whole, name)
+        let found = self.imported_function(path, module, name);
+        let found = found.map(|callable| callable.iri);
+        module.bare.borrow_mut().insert(name.to_string(), found);
+        found
     }
 
-    /// The one function that `imports` bring in under `name`. An import that
-    /// names a module outside the index could be the one that supplies it, so
-    /// it leaves the call unresolved.
-    fn supplied<'b>(
+    /// What a bare `name` means in a module that does not declare it.
+    fn imported_function(
         &self,
-        imports: impl Iterator<Item = &'b ModuleImport>,
+        path: &'a str,
+        module: &Module<'a>,
+        name: &str,
+    ) -> Option<&'a Callable<'a>> {
+        if INTERCEPTED_BUILTINS.contains(&name) {
+            // Only the module that declares the function can hand it on. If
+            // an import names the function, the globs do not count.
+            let mut naming = module.naming(name).peekable();
+            let named = naming.peek().is_some();
+            let globs = module.imports.iter();
+            let globs = globs.filter(|import| !named && import.glob);
+            let mut found = Vec::new();
+            for import in naming.chain(globs) {
+                found.extend(self.declared(import.target.as_deref()?, name)?);
+            }
+            return only(found);
+        }
+        // An import that names the function decides, if it leads to one. Two
+        // that lead to different functions are refused by the compiler.
+        let mut named: Option<&Callable<'_>> = None;
+        for import in module.naming(name) {
+            let target = import.target.as_deref()?;
+            let Some(found) = self.named(target, name, &mut Vec::new())? else {
+                continue;
+            };
+            if named.is_some_and(|first| first.iri != found.iri) {
+                return None;
+            }
+            named = Some(found);
+        }
+        if named.is_some() {
+            return named;
+        }
+        // Then a glob of a module that declares the function. A glob of a
+        // module that only hands it on decides nothing.
+        let mut globs: Vec<(&str, &Callable<'_>)> = Vec::new();
+        let mut outside = Vec::new();
+        for import in module.imports.iter().filter(|import| import.glob) {
+            match import.target.as_deref() {
+                None => outside.push(import.specifier.as_str()),
+                Some(target) => {
+                    if let Some(declared) = self.declared(target, name)?
+                        && globs.iter().all(|(_, known)| known.iri != declared.iri)
+                    {
+                        globs.push((target, declared));
+                    }
+                }
+            }
+        }
+        match (globs.as_slice(), outside.is_empty()) {
+            ([(_, only)], true) => Some(only),
+            // No import decides: it is the first one the program loads, and
+            // the compiler asks only that some import brings the name in.
+            ([], true) => self
+                .first_loaded(path, module, name)
+                .filter(|_| self.sees(module, name)),
+            // A module outside the index may declare it, and then it decides.
+            ([], false) => None,
+            // Of several globs the compiler takes the one whose module it
+            // loaded first, and refuses the program when none of them is the
+            // first of all. Where the program starts, the imports are loaded
+            // in the order written.
+            _ if self.imported.contains(path) => None,
+            _ => module.imports.iter().find_map(|import| {
+                let target = import.target.as_deref();
+                let glob = globs.iter().find(|(module, _)| Some(*module) == target);
+                let unknown = target.is_none() && outside.contains(&import.specifier.as_str());
+                (glob.is_some() || unknown).then_some(glob.map(|(_, declared)| *declared))
+            })?,
+        }
+    }
+
+    /// `q::f()`: the function `f` of the module that an import calls `q`.
+    fn qualified(
+        &self,
+        path: &'a str,
+        module: &Module<'a>,
+        qualifier: &str,
         name: &str,
     ) -> Option<&'a str> {
-        let mut found = Vec::new();
-        for import in imports {
-            found.extend(self.exports(import.target.as_deref()?, name)?);
+        // `lib::meet(..)` is answered by the lowering like `meet(..)`; only a
+        // method of that name runs, and the caller has looked for one.
+        if LOWERED_CALLS.contains(&name) {
+            return None;
         }
-        Some(only(found)?.iri)
+        // After `use a::T`, `T::f()` can only be a method.
+        let imports = module.imports.iter();
+        let mut imports = imports.filter(|import| !import.item && import.qualifies(qualifier));
+        let target = imports.next()?.target.as_deref()?;
+        if imports.any(|other| other.target.as_deref() != Some(target)) {
+            return None;
+        }
+        match self.declared(target, name)? {
+            Some(declared) => Some(declared.iri),
+            // The module only hands the name on. The compiler does not follow
+            // it there: the call means the first function of that name it
+            // loaded, also one this module does not import.
+            None if module.functions.contains_key(name) => None,
+            None => Some(self.first_loaded(path, module, name)?.iri),
+        }
     }
 
-    /// Public functions called `name` that importers of `path` can see, or
-    /// `None` when a re-export leads outside the index.
-    fn exports(&self, path: &str, name: &str) -> Option<Vec<&'a Callable<'a>>> {
-        let mut found = Vec::new();
-        if !self.exported.contains(name) {
-            return Some(found);
+    /// The public function `name` that the module at `path` declares itself.
+    /// `None` when it declares more than one.
+    fn declared(&self, path: &str, name: &str) -> Option<Option<&'a Callable<'a>>> {
+        let own = self
+            .modules
+            .get(path)
+            .and_then(|module| module.functions.get(name));
+        let mut public = own.into_iter().flatten().copied();
+        let mut public = public
+            .by_ref()
+            .filter(|callable| callable.public)
+            .peekable();
+        match public.peek() {
+            Some(_) => Some(Some(only(public)?)),
+            None => Some(None),
         }
-        let mut seen = HashSet::new();
-        let mut pending = vec![path];
-        while let Some(path) = pending.pop() {
-            let Some((path, module)) = self.modules.get_key_value(path) else {
+    }
+
+    /// What an import that names `name` from the module at `path` brings in.
+    /// The compiler takes the module's own function; else follows a `pub use`
+    /// that lists the name; else takes a `pub use x::*` of a module that
+    /// declares it. It follows no other glob and no `pub use x`.
+    /// `Some(None)` when that ends in nothing: the import then decides nothing.
+    fn named(
+        &self,
+        path: &str,
+        name: &str,
+        seen: &mut Vec<&'a str>,
+    ) -> Option<Option<&'a Callable<'a>>> {
+        let Some((path, module)) = self.modules.get_key_value(path) else {
+            return Some(None);
+        };
+        if let Some(declared) = self.declared(path, name)? {
+            return Some(Some(declared));
+        }
+        if seen.contains(path) {
+            return Some(None);
+        }
+        seen.push(path);
+        if seen.len() > MAX_LOADED_MODULES {
+            return None;
+        }
+        for import in module.naming(name).filter(|import| import.public) {
+            if let Some(found) = self.named(import.target.as_deref()?, name, seen)? {
+                return Some(Some(found));
+            }
+        }
+        let mut found: Option<&Callable<'_>> = None;
+        let globs = module.imports.iter();
+        for import in globs.filter(|import| import.public && import.glob) {
+            let Some(declared) = self.declared(import.target.as_deref()?, name)? else {
                 continue;
             };
-            if !seen.insert(*path) {
-                continue;
+            // Of several the compiler hands on the one it loaded first.
+            if found.is_some_and(|first| first.iri != declared.iri) {
+                return None;
             }
-            let own = module.functions.get(name).into_iter().flatten().copied();
-            let before = found.len();
-            found.extend(own.filter(|callable| callable.public));
-            if found.len() > before {
-                // A module's own declaration hides what it re-exports.
-                continue;
-            }
-            // As for a caller, a name listed in a `pub use` beats a glob.
-            let public = || module.imports.iter().filter(|import| import.public);
-            let mut listed = public().filter(|import| import.lists(name)).peekable();
-            if listed.peek().is_some() {
-                for import in listed {
-                    pending.push(import.target.as_deref()?);
+            found = Some(declared);
+        }
+        Some(found)
+    }
+
+    /// Whether some import of the module brings `name` in: the compiler's
+    /// check behind `E-NOT-IMPORTED`, read generously. A glob, a whole-module
+    /// import and an import that lists the name count, and so does what their
+    /// module re-exports the same way.
+    fn sees(&self, module: &Module<'a>, name: &str) -> bool {
+        let mut seen = HashSet::new();
+        let mut pending = vec![(module, false)];
+        while let Some((module, public_only)) = pending.pop() {
+            let listed = module.naming.get(name);
+            for (place, import) in module.imports.iter().enumerate() {
+                let brings = import.glob
+                    || import.whole
+                    || listed.is_some_and(|places| places.contains(&place));
+                if !brings || (public_only && !import.public) {
+                    continue;
                 }
-            } else {
-                for import in public().filter(|import| import.names.is_none()) {
-                    pending.push(import.target.as_deref()?);
+                let target = import.target.as_deref();
+                let Some((target, next)) = target.and_then(|path| self.modules.get_key_value(path))
+                else {
+                    return true;
+                };
+                let own = next.functions.get(name).into_iter().flatten();
+                if own.into_iter().any(|callable| callable.public) {
+                    return true;
+                }
+                if seen.insert(*target) {
+                    pending.push((next, true));
                 }
             }
         }
-        Some(found)
+        false
+    }
+
+    /// The first public function `name` the compiler loads for the program
+    /// that starts at `path`. A module that others import is part of programs
+    /// not known here; each of them loads what the module imports, so there
+    /// the answer is a function that no other module declares.
+    fn first_loaded(
+        &self,
+        path: &'a str,
+        module: &Module<'a>,
+        name: &str,
+    ) -> Option<&'a Callable<'a>> {
+        let program = self.program(path, module)?;
+        if self.imported.contains(path) {
+            let sole = (*self.exported.get(name)?)?;
+            let certain = program.loaded.contains(sole) && !program.order.contains(&None);
+            return certain.then(|| self.declared(sole, name))??;
+        }
+        for loaded in &program.order {
+            // A module outside the index may be the one that declares it.
+            if let Some(declared) = self.declared((*loaded)?, name)? {
+                return Some(declared);
+            }
+        }
+        None
+    }
+
+    fn program<'m>(&'m self, path: &'a str, module: &'m Module<'a>) -> Option<&'m Program<'a>> {
+        let program = module.program.get_or_init(|| {
+            let mut order = vec![Some(path)];
+            let mut loaded = HashSet::from([path]);
+            let mut next = 0;
+            while let Some(module) = order.get(next).copied() {
+                next += 1;
+                let imports = module.and_then(|path| self.modules.get(path));
+                for import in imports.into_iter().flat_map(|module| &module.imports) {
+                    let target = import.target.as_deref();
+                    match target.and_then(|path| self.modules.get_key_value(path)) {
+                        Some((target, _)) => {
+                            if loaded.insert(*target) {
+                                if loaded.len() > MAX_LOADED_MODULES {
+                                    return None;
+                                }
+                                order.push(Some(*target));
+                            }
+                        }
+                        None => order.push(None),
+                    }
+                }
+            }
+            Some(Program { order, loaded })
+        });
+        program.as_ref()
     }
 
     /// Methods are found through their type, not through an import, so every
     /// module the compiler loads counts.
     fn method_of(
         &self,
-        path: &str,
+        path: &'a str,
         module: &Module<'a>,
         type_name: &str,
         name: &str,
@@ -1123,32 +1323,17 @@ impl<'a> CallScopes<'a> {
         }
         // `use gone::{Circle}`: the type is declared outside the index, and a
         // `Circle` found elsewhere is another type.
-        let mut imports = module.imports.iter();
-        if imports.any(|import| import.target.is_none() && import.lists(type_name)) {
+        if module
+            .naming(type_name)
+            .any(|import| import.target.is_none())
+        {
             return None;
         }
-        let closure = module.closure.get_or_init(|| {
-            let mut loaded = HashSet::new();
-            let mut pending = vec![path];
-            while let Some(path) = pending.pop() {
-                let Some((path, module)) = self.modules.get_key_value(path) else {
-                    continue;
-                };
-                if loaded.insert(*path) {
-                    if loaded.len() > MAX_LOADED_MODULES {
-                        return None;
-                    }
-                    let imports = module.imports.iter();
-                    pending.extend(imports.filter_map(|import| import.target.as_deref()));
-                }
-            }
-            Some(loaded)
-        });
-        let closure = closure.as_ref()?;
+        let loaded = &self.program(path, module)?.loaded;
         only(
             of_type
                 .iter()
-                .filter(|method| closure.contains(method.module))
+                .filter(|method| loaded.contains(method.module))
                 .map(|method| method.callable),
         )
     }
@@ -1211,18 +1396,15 @@ fn unwrap_parentheses(expr: &str) -> &str {
     }
 }
 
-/// `(*c).f()`, `(&c).f()` and `(c).f()` call a method of the variable `c`.
+/// `(*c).f()` and `(c).f()` call a method of the variable `c`. `(&c).f()`
+/// does not: there the compiler looks for a function `f`.
 fn dereferenced(receiver: &str) -> &str {
     let mut inner = receiver;
     loop {
         let unwrapped = inner
             .strip_prefix('(')
             .and_then(|rest| rest.strip_suffix(')'));
-        let borrowed = || {
-            let rest = inner.strip_prefix("&!").or_else(|| inner.strip_prefix('&'));
-            rest.or_else(|| inner.strip_prefix('*'))
-        };
-        match unwrapped.or_else(borrowed) {
+        match unwrapped.or_else(|| inner.strip_prefix('*')) {
             Some(next) => inner = next.trim(),
             None => break,
         }
@@ -1411,7 +1593,8 @@ mod tests {
             ("V::<fn() -> T>::new", Callee::Path("V", "new")),
             ("(f)", Callee::Function("f")),
             ("(*c).f", Callee::Method("c", "f")),
-            ("(&!c).f", Callee::Method("c", "f")),
+            ("(&!c).f", Callee::Method("(&!c)", "f")),
+            ("(&c).f", Callee::Method("(&c)", "f")),
             ("((c)).f", Callee::Method("c", "f")),
             ("(a + b).f", Callee::Method("(a + b)", "f")),
             ("(( a::f ))", Callee::Path("a", "f")),
@@ -1571,6 +1754,8 @@ mod tests {
                 ("late.sio", &[], &["use open::*"]),
                 // `gone` and `lost` are not indexed.
                 ("facade.sio", &[], &["pub use gone::{h}", "pub use a::*"]),
+                ("plain.sio", &[], &["pub use lost", "pub use b"]),
+                ("via.sio", &[], &["use plain::{k}"]),
                 (
                     "main.sio",
                     &[],
@@ -1595,6 +1780,11 @@ mod tests {
                     "`open` may hand on the g of `lost`"
                 );
                 assert_eq!(call("h"), None, "the facade hands on the h of `gone`");
+                assert_eq!(
+                    scopes.resolve("via.sio", None, "k", FREE),
+                    None,
+                    "`plain` may hand on the k of `lost`"
+                );
                 assert_eq!(call("b::k"), Some("b.sio#k"));
                 assert_eq!(call("inner::k"), None);
                 let after = |name| scopes.resolve("after.sio", None, name, FREE);
@@ -1608,8 +1798,11 @@ mod tests {
         );
     }
 
+    // The programs of the next six tests were run through `souc run`; the
+    // comments give what each printed.
+
     #[test]
-    fn a_declaration_beats_a_re_export_wherever_it_stands() {
+    fn a_glob_decides_only_for_a_module_that_declares_the_name() {
         with_program(
             &[
                 ("a.sio", &["pub f"], &[]),
@@ -1617,33 +1810,245 @@ mod tests {
                 ("c.sio", &["pub g"], &[]),
                 ("hands_on_b.sio", &[], &["pub use b::*"]),
                 ("hands_on_c.sio", &[], &["pub use c::*"]),
+                // `f()` printed a's and `g()` b's; with the first two lines
+                // swapped, `g()` printed c's.
                 (
                     "main.sio",
                     &[],
                     &["use hands_on_b::*", "use hands_on_c::*", "use a::*"],
                 ),
+                (
+                    "swapped.sio",
+                    &[],
+                    &["use hands_on_c::*", "use hands_on_b::*", "use a::*"],
+                ),
+                // `f()` printed 1 and `g()` 10: p's, though q's `f` is listed.
+                ("p.sio", &["pub f", "pub g"], &[]),
+                ("q.sio", &["pub f", "pub g"], &[]),
+                ("facade.sio", &[], &["pub use p::*", "pub use q::{f}"]),
+                ("through_glob.sio", &[], &["use facade::*"]),
+                // Printed 2 and 10.
+                ("by_name.sio", &[], &["use facade::{f, g}"]),
+                // `f()` printed 3: r's, though s declares one and r is
+                // imported for another name only.
+                ("r.sio", &["pub f", "pub only_r"], &[]),
+                ("s.sio", &["pub f"], &["pub use r::*"]),
+                ("hands_on_s.sio", &[], &["pub use s::*"]),
+                (
+                    "own_hidden.sio",
+                    &[],
+                    &["use r::{only_r}", "use hands_on_s::*"],
+                ),
             ],
             |scopes| {
-                let call = |name| scopes.resolve("main.sio", None, name, FREE);
-                assert_eq!(call("f"), Some("a.sio#f"), "declared by a glob's module");
-                assert_eq!(call("g"), None, "two re-exports, and no rule measured");
+                let call = |path, name| scopes.resolve(path, None, name, FREE);
+                assert_eq!(call("main.sio", "f"), Some("a.sio#f"));
+                assert_eq!(call("main.sio", "g"), Some("b.sio#g"), "loaded first");
+                assert_eq!(call("swapped.sio", "g"), Some("c.sio#g"), "loaded first");
+                assert_eq!(call("through_glob.sio", "f"), Some("p.sio#f"));
+                assert_eq!(call("through_glob.sio", "g"), Some("p.sio#g"));
+                assert_eq!(call("by_name.sio", "f"), Some("q.sio#f"));
+                assert_eq!(call("by_name.sio", "g"), Some("p.sio#g"));
+                assert_eq!(call("own_hidden.sio", "f"), Some("r.sio#f"));
             },
         );
     }
 
     #[test]
-    fn a_listed_re_export_beats_a_glob_re_export() {
+    fn an_import_by_name_follows_only_what_the_compiler_follows() {
+        with_program(
+            &[
+                ("a.sio", &["pub f"], &[]),
+                ("b.sio", &["pub f"], &[]),
+                ("mid.sio", &[], &["pub use b::*"]),
+                ("top.sio", &[], &["pub use mid::*"]),
+                // Printed 1: a glob of a glob is not followed.
+                ("two_globs.sio", &[], &["use a::*", "use top::{f}"]),
+                // Printed 2.
+                ("one_glob.sio", &[], &["use a::*", "use mid::{f}"]),
+                // Printed 1: `pub use b` hands nothing on by name.
+                ("whole.sio", &[], &["pub use b"]),
+                ("through_whole.sio", &[], &["use a::*", "use whole::{f}"]),
+            ],
+            |scopes| {
+                let call = |path| scopes.resolve(path, None, "f", FREE);
+                assert_eq!(call("two_globs.sio"), Some("a.sio#f"));
+                assert_eq!(call("one_glob.sio"), Some("b.sio#f"));
+                assert_eq!(call("through_whole.sio"), Some("a.sio#f"));
+            },
+        );
+    }
+
+    #[test]
+    fn a_whole_module_import_does_not_choose_a_function() {
         with_program(
             &[
                 ("a.sio", &["pub f", "pub g"], &[]),
-                ("b.sio", &["pub f", "pub g"], &[]),
-                ("facade.sio", &[], &["pub use a::*", "pub use b::{f}"]),
-                ("main.sio", &[], &["use facade::*"]),
+                ("b.sio", &["pub f", "pub from_b"], &["pub use a::*"]),
+                // `f()` printed 1: a is loaded first, for `g`.
+                ("main.sio", &[], &["use a::{g}", "use b"]),
+            ],
+            |scopes| {
+                let call = |path, name| scopes.resolve(path, None, name, FREE);
+                assert_eq!(call("main.sio", "f"), Some("a.sio#f"));
+                assert_eq!(call("main.sio", "b::from_b"), Some("b.sio#from_b"));
+                assert_eq!(call("b.sio", "f"), Some("b.sio#f"), "its own");
+            },
+        );
+    }
+
+    #[test]
+    fn only_where_a_program_starts_is_the_first_function_loaded_known() {
+        with_program(
+            &[
+                ("a.sio", &["pub f"], &[]),
+                ("b.sio", &["pub f", "pub only_b"], &[]),
+                // `call_m()` printed 2 both times: main loads b before m.
+                ("m.sio", &["pub call_m"], &["use a::*", "use b::*"]),
+                ("m2.sio", &["pub call_m2"], &["use a", "use b"]),
+                (
+                    "main.sio",
+                    &[],
+                    &["use b::{only_b}", "use m::{call_m}", "use m2::{call_m2}"],
+                ),
+                // `f()` printed 1 in both, and `x()` 102.
+                ("c.sio", &["pub x"], &["use b::*"]),
+                ("globs.sio", &[], &["use c::{x}", "use a::*", "use b::*"]),
+                ("wholes.sio", &[], &["use c::{x}", "use a", "use b"]),
+            ],
+            |scopes| {
+                let call = |path| scopes.resolve(path, None, "f", FREE);
+                assert_eq!(call("m.sio"), None, "a's in a program that starts at m");
+                assert_eq!(call("m2.sio"), None);
+                assert_eq!(call("globs.sio"), Some("a.sio#f"));
+                assert_eq!(call("wholes.sio"), Some("a.sio#f"));
+                assert_eq!(call("c.sio"), Some("b.sio#f"), "its one glob");
+            },
+        );
+    }
+
+    #[test]
+    fn a_module_others_import_reaches_what_only_one_module_declares() {
+        with_program(
+            &[
+                ("d.sio", &["pub only_d", "pub twice"], &[]),
+                ("e.sio", &["pub twice"], &[]),
+                ("facade.sio", &[], &["pub use d::*"]),
+                ("lib.sio", &["pub go"], &["use facade::*"]),
+                ("open.sio", &["pub go_open"], &["use facade::*", "use lost"]),
+                ("blind.sio", &["pub go_blind"], &["use facade::{twice}"]),
+                (
+                    "main.sio",
+                    &[],
+                    &[
+                        "use lib::{go}",
+                        "use open::{go_open}",
+                        "use blind::{go_blind}",
+                    ],
+                ),
+            ],
+            |scopes| {
+                let call = |path, name| scopes.resolve(path, None, name, FREE);
+                assert_eq!(call("lib.sio", "only_d"), Some("d.sio#only_d"));
+                assert_eq!(call("lib.sio", "twice"), None, "e's, if e is loaded first");
+                assert_eq!(call("open.sio", "only_d"), None, "`lost` may declare one");
+                assert_eq!(call("blind.sio", "only_d"), None, "no import brings it in");
+                assert_eq!(call("blind.sio", "twice"), Some("d.sio#twice"), "named");
+            },
+        );
+    }
+
+    // The compiler's own `tests/run-pass/string_search_*.sio`.
+    #[test]
+    fn a_string_search_reaches_a_function_only_when_it_is_imported() {
+        with_program(
+            &[
+                ("lib.sio", &["pub str_index_of", "pub str_new"], &[]),
+                ("export.sio", &[], &["pub use lib::{str_index_of}"]),
+                ("private.sio", &["str_index_of", "pub probe"], &[]),
+                ("whole.sio", &[], &["use lib"]),
+                ("reexport.sio", &[], &["use export::{str_index_of}"]),
+                ("unimported.sio", &[], &["use lib::{str_new}"]),
+                ("scope.sio", &[], &["use private::*"]),
+            ],
+            |scopes| {
+                let call = |path| scopes.resolve(path, None, "str_index_of", FREE);
+                assert_eq!(call("whole.sio"), Some("lib.sio#str_index_of"));
+                assert_eq!(call("reexport.sio"), Some("lib.sio#str_index_of"));
+                assert_eq!(call("unimported.sio"), None, "the prelude's search");
+                assert_eq!(call("scope.sio"), None, "the prelude's search");
+            },
+        );
+    }
+
+    #[test]
+    fn a_qualified_call_goes_through_the_import_it_names() {
+        with_program(
+            &[
+                ("a.sio", &["pub f", "pub g"], &[]),
+                ("b.sio", &["pub f"], &[]),
+                ("dir/sub/m.sio", &["pub f"], &[]),
+                ("facade.sio", &[], &["pub use b::{f}"]),
+                // `facade::f()` printed 1, `m::f()` and `dir::sub::m::f()` 2,
+                // `sub::m::f()` 1.
+                (
+                    "main.sio",
+                    &[],
+                    &["use a::{g}", "use facade", "use dir::sub::m"],
+                ),
+                // `facade::f()` printed 9 here: z's, which lib never imports.
+                ("z.sio", &["pub f", "pub only_z"], &[]),
+                ("lib.sio", &["pub call_lib"], &["use facade"]),
+                (
+                    "other.sio",
+                    &[],
+                    &["use z::{only_z}", "use lib::{call_lib}"],
+                ),
+            ],
+            |scopes| {
+                let call = |path, name| scopes.resolve(path, None, name, FREE);
+                assert_eq!(call("main.sio", "facade::f"), Some("a.sio#f"));
+                assert_eq!(call("main.sio", "m::f"), Some("dir/sub/m.sio#f"));
+                assert_eq!(call("main.sio", "dir::sub::m::f"), Some("dir/sub/m.sio#f"));
+                assert_eq!(
+                    call("main.sio", "sub::m::f"),
+                    None,
+                    "no import is called that"
+                );
+                assert_eq!(call("main.sio", "a::g"), Some("a.sio#g"));
+                assert_eq!(call("lib.sio", "facade::f"), None, "the program decides");
+            },
+        );
+    }
+
+    #[test]
+    fn a_call_the_lowering_answers_itself_has_no_edge() {
+        with_program(
+            &[
+                // Printed `he`, 0 and nan: none of the three functions ran.
+                // `lib::meet(..)` printed nan too, and `T::meet(..)` 333.
+                (
+                    "lib.sio",
+                    &[
+                        "pub str_slice",
+                        "pub covariance_of",
+                        "pub en_of",
+                        "pub meet",
+                    ],
+                    &[],
+                ),
+                (
+                    "main.sio",
+                    &["meet", "T::meet"],
+                    &["use lib::{str_slice, covariance_of, en_of}", "use lib"],
+                ),
             ],
             |scopes| {
                 let call = |name| scopes.resolve("main.sio", None, name, FREE);
-                assert_eq!(call("f"), Some("b.sio#f"));
-                assert_eq!(call("g"), Some("a.sio#g"));
+                for name in ["str_slice", "covariance_of", "en_of", "meet", "lib::meet"] {
+                    assert_eq!(call(name), None, "{name}");
+                }
+                assert_eq!(call("T::meet"), Some("main.sio#T::meet"), "a method runs");
             },
         );
     }

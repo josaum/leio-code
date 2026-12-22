@@ -40,7 +40,9 @@ use crate::model::{
 // Version 5 separates declarations that previously shared a symbol identity.
 // Version 6 adds Sounio, and names the function in a Rust `f::<T>()` call
 // instead of its type argument.
-const CODE_GRAPH_VERSION: u32 = 6;
+// Version 7 stores what a Sounio call resolves through: the receiver's type as
+// the compiler's lowering sees it, and the type a declaration states.
+const CODE_GRAPH_VERSION: u32 = 7;
 /// Query-cache schema version. Bump when cache fields or importer index keys
 /// change so stale `query-cache.json` files force a rebuild.
 ///
@@ -50,7 +52,10 @@ const CODE_GRAPH_VERSION: u32 = 6;
 /// `importers_by_raw` and collided on short names (`json`, `os`, `auth`).
 ///
 /// v11 indexes importers of Sounio files (`.sio`), which v10 caches lack.
-pub(crate) const QUERY_CACHE_VERSION: u32 = 11;
+///
+/// v12 follows code-graph version 7: the Sounio call edges of a v11 cache
+/// were resolved by other rules.
+pub(crate) const QUERY_CACHE_VERSION: u32 = 12;
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const PROV_SPECIALIZATION_OF: &str = "http://www.w3.org/ns/prov#specializationOf";
 
@@ -4169,14 +4174,21 @@ impl Pair<Other> {
     fn left_size(self: &Pair<Other>, o: Other) -> i64 { o.size() }
 }
 fn width(a: &A) -> i64 { 300 }
+fn bits(x: i64) -> i64 { 300 }
+impl i64 {
+    fn bits(self: i64) -> i64 { 64 }
+}
 var G: A = A { v: 1 }
+var COUNT: i64 = 5
 fn variant() -> i64 {
     let s = Shape::Circle { r: 3 }
     s.area()
 }
 fn measure<A: Sized2>(x: A) -> i64 { x.size() }
 fn on_global() -> i64 { G.tag() }
+fn on_count() -> i64 { COUNT.bits() }
 fn through(c: &A) -> i64 { (*c).tag() }
+fn borrowed(c: A) -> i64 { (&c).width() }
 fn arms(x: A, o: Option<Other>) -> i64 {
     match o {
         Some(x) => x.v,
@@ -4208,6 +4220,8 @@ fn main() -> i64 with IO {
     print_int(variant() + measure::<Other>(Other { v: 1 }) + on_global() + through(&a))
     print_int(a.twin(&b) + a.span(&b) + closure() + narrow())
     print_int(arms(A { v: 0 }, None) + after_for(A { v: 0 }))
+    let p = Pair { left: Other { v: 1 } }
+    print_int(p.left_size(Other { v: 2 }) + on_count() + borrowed(A { v: 3 }))
     0
 }
 ",
@@ -4220,13 +4234,18 @@ fn main() -> i64 with IO {
                 // or `width` first, and there is a `width`.
                 ("A::same", "A::tag", app),
                 ("A::twin", "A::tag", app),
+                // `impl Pair<Other>` names the struct `Other`.
+                ("Pair::left_size", "Other::size", app),
                 ("main", "A::span", app),
                 ("main", "A::twin", app),
+                ("main", "Pair::left_size", app),
                 ("main", "after_for", app),
                 ("main", "arms", app),
+                ("main", "borrowed", app),
                 ("main", "closure", app),
                 ("main", "measure", app),
                 ("main", "narrow", app),
+                ("main", "on_count", app),
                 ("main", "on_global", app),
                 ("main", "through", app),
                 ("main", "variant", app),
@@ -4237,10 +4256,12 @@ fn main() -> i64 with IO {
                 // `Shape::Circle { .. }` is a Shape, not the struct Circle.
                 ("variant", "Shape::area", app),
                 // Left open: `x.size()` in `measure`, whose `A` is a type
-                // parameter, as `Other` is in `impl Pair<Other>`; in `arms` and `after_for`, where the pattern and
+                // parameter; in `arms` and `after_for`, where the pattern and
                 // the loop variable still hide the parameter; in `closure`,
-                // whose typed parameter the compiler does not dispatch on; and
-                // `n.size()` in `narrow`, which runs the method of i64.
+                // whose typed parameter the compiler does not dispatch on;
+                // `n.size()` in `narrow`, which runs the method of i64; and
+                // `COUNT.bits()` and `(&c).width()`, which call the functions
+                // `bits` and `width`.
             ]
         );
     }
