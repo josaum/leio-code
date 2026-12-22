@@ -4129,6 +4129,26 @@ fn main() -> i64 with IO {
     }
 
     #[test]
+    fn a_sounio_path_pattern_binds_no_variable() {
+        // `souc run` prints 7 for `pick(E::red)`.
+        let cache = graph_of(&[(
+            "app/main.sio",
+            SourceLanguage::Sounio,
+            "\
+enum E { red, blue }
+fn red() -> i64 { 7 }
+fn pick(e: E) -> i64 {
+    match e {
+        E::red => red(),
+        E::blue => 2,
+    }
+}
+",
+        )]);
+        assert_eq!(resolved_calls(&cache), [("pick", "red", "app/main.sio")]);
+    }
+
+    #[test]
     fn sounio_receivers_the_compiler_does_not_dispatch_on_stay_open() {
         let cache = graph_of(&[(
             "app/main.sio",

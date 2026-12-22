@@ -438,6 +438,8 @@ impl<'a> Locals<'a> {
                         self.bind(name, None);
                     }
                 }
+                // `E::red` names a variant and binds nothing.
+                "scoped_identifier" => {}
                 // In `P { x: a }` the field is `x` and the variable is `a`.
                 "field_pattern" => pending.extend(
                     node.child_by_field_name("pattern")
