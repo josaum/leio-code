@@ -814,8 +814,11 @@ one the compiler's scoping rules reach from the calling file: its own functions,
 then named imports, then whole-module imports in the order written (the first
 module that declares the name wins), following `pub use`. A method call
 resolves through the type of its receiver, and only when the source states that
-type: a typed parameter or `let`, a struct literal, a `T::new(..)` declared to
-return `T`, or `self`. Calls to builtins, to private functions of other files, on values whose
+type: a typed parameter or `let`, a module-level variable with a written type,
+a struct literal, a `T::new(..)` declared to return `T`, or `self`. A name
+bound by a `match` arm, an `if let` or a `for` hides an outer variable or
+function of that name until the block around it ends, as it does in the
+compiler's lowering. Calls to builtins, to private functions of other files, on values whose
 type only the compiler knows, through imports of files outside the index, and
 to names that stay ambiguous keep only their `callsName` literal.
 

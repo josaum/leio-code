@@ -20,6 +20,17 @@ use crate::model::SymbolKind;
 /// The compiler tries at most this many directories above the importing file.
 const MAX_ANCESTORS: usize = 8;
 
+/// Methods the compiler answers itself for its own `Seq` and `Knowledge`, also
+/// where a module declares a type of that name (`lower_method_call_expr_ref`
+/// in `self-hosted/ir/lower.sio`).
+const INTRINSIC_METHODS: [(&str, &[&str]); 2] = [
+    ("Knowledge", &["unwrap"]),
+    (
+        "Seq",
+        &["count", "get", "len", "push", "push_uncertain", "set"],
+    ),
+];
+
 /// The compiler loads at most this many modules for one program: its module
 /// graph saturates there (`node_count >= 256` in `module_frontend.sio`).
 const MAX_LOADED_MODULES: usize = 256;
@@ -151,26 +162,23 @@ pub(crate) fn method_scope(node: Node<'_>, source: &str) -> Option<String> {
 
 /// The name method lookup knows a type by: no reference, type arguments or
 /// module path.
-fn type_name<'a>(mut node: Node<'_>, source: &'a str) -> Option<&'a str> {
-    loop {
-        node = match node.kind() {
-            "reference_type" | "pointer_type" | "generic_type" | "refinement_type" => {
-                node.child_by_field_name("type")?
-            }
-            "scoped_type_identifier" => node.child_by_field_name("name")?,
-            "parenthesized_type" => node.named_child(0)?,
-            "knowledge_type" => return Some("Knowledge"),
-            "type_identifier" | "primitive_type" | "self_type" => break,
-            _ => return None,
-        };
+fn type_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    let (node, _) = named_type(node)?;
+    if node.kind() == "knowledge_type" {
+        return Some("Knowledge");
     }
     let text = source.get(node.byte_range())?.trim();
     (!text.is_empty()).then_some(text)
 }
 
-/// The name of the type a function says it returns.
-pub(crate) fn result_type<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
-    type_name(node.child_by_field_name("return_type")?, source)
+/// The name of the type a function says it returns, or a module-level
+/// `let`, `var` or `const` is declared with.
+pub(crate) fn stated_type<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    let field = match node.kind() {
+        "let_item" | "var_item" | "const_item" => "type",
+        _ => "return_type",
+    };
+    type_name(node.child_by_field_name(field)?, source)
 }
 
 /// Whether a glob import of the module brings a declaration into scope.
@@ -204,16 +212,22 @@ pub(crate) fn is_public(node: Node<'_>) -> bool {
 }
 
 /// Whether variables bound inside `node_kind` go out of scope after it.
+///
+/// The compiler opens a scope for a function body and for a block, and for
+/// nothing else: a variable bound by a `match` arm, an `if let` or a `for`
+/// stays bound until the block around it ends (`lower_match_arm_ref` and
+/// `lower_for_in_expr_ref` in `self-hosted/ir/lower.sio`). Its type checker ends
+/// them with the arm. Until the block ends the two disagree about such a name,
+/// so it is kept bound and a call through it stays unresolved.
 pub(crate) fn opens_block(node_kind: &str) -> bool {
     matches!(
         node_kind,
         "function_item"
             | "function_signature_item"
+            | "impl_item"
+            | "trait_item"
             | "closure_expression"
             | "block"
-            | "match_arm"
-            | "for_expression"
-            | "if_expression"
             | "while_expression"
             | "handler_clause"
             | "handler_return_clause"
@@ -232,6 +246,10 @@ pub(crate) enum Receiver {
     Typed(String),
     /// A local variable bound to `T::new(..)`: a `T` if `new` says it returns one.
     Constructed(String),
+    /// A local variable of this type, bound where the compiler does not use
+    /// the type to find a method: it calls a function of the method's name if
+    /// the program has one.
+    Loose(String),
 }
 
 /// The variables in scope during a walk. A variable hides a function of its
@@ -239,8 +257,19 @@ pub(crate) enum Receiver {
 #[derive(Default)]
 pub(crate) struct Locals<'a> {
     bound: Vec<(&'a str, Option<Known<'a>>)>,
-    /// Changes that wait until the node with this id has been left.
-    deferred: Vec<(usize, Deferred<'a>)>,
+    /// Where each bound name stands in `bound`, innermost last. Most callees
+    /// are not variables, and this answers them without a search.
+    slots: HashMap<&'a str, Vec<usize>>,
+    /// The type parameters in scope. A variable of such a type has the type
+    /// its caller chose.
+    generics: Vec<&'a str>,
+}
+
+/// A point to return to with [`Locals::truncate`].
+#[derive(Clone, Copy)]
+pub(crate) struct Mark {
+    bound: usize,
+    generics: usize,
 }
 
 /// How the type of a variable is known.
@@ -250,47 +279,71 @@ enum Known<'a> {
     Declared(&'a str),
     /// The value is `T::new(..)`.
     Constructed(&'a str),
-}
-
-enum Deferred<'a> {
-    Bind(&'a str),
-    /// Drops every variable bound after the first this many.
-    Forget(usize),
+    /// Written at the binding, where the compiler does not dispatch on it.
+    Loose(&'a str),
 }
 
 impl<'a> Locals<'a> {
-    /// A point to return to with [`Locals::truncate`].
-    pub(crate) fn mark(&self) -> usize {
-        self.bound.len()
+    pub(crate) fn mark(&self) -> Mark {
+        Mark {
+            bound: self.bound.len(),
+            generics: self.generics.len(),
+        }
     }
 
-    pub(crate) fn truncate(&mut self, mark: usize) {
-        self.bound.truncate(mark);
+    pub(crate) fn truncate(&mut self, mark: Mark) {
+        for (name, _) in self.bound.drain(mark.bound.min(self.bound.len())..) {
+            if let Some(slots) = self.slots.get_mut(name) {
+                slots.pop();
+                if slots.is_empty() {
+                    self.slots.remove(name);
+                }
+            }
+        }
+        self.generics.truncate(mark.generics);
     }
 
     /// Call before the children of `node` are visited.
     pub(crate) fn enter(&mut self, node: Node<'_>, source: &'a str) {
         match node.kind() {
-            "match_arm" => {
+            // The compiler binds the variable of `for x in a..b` before it
+            // reads `b`.
+            "match_arm" | "for_expression" => {
                 if let Some(pattern) = node.child_by_field_name("pattern") {
                     self.bind_pattern(pattern, source);
                 }
             }
-            // In `for x in x.items() { .. }` the call is made on the outer `x`.
-            "for_expression" => {
-                let name = node
-                    .child_by_field_name("pattern")
-                    .and_then(|pattern| source.get(pattern.byte_range()));
-                if let (Some(name), Some(value)) = (name, node.child_by_field_name("value")) {
-                    self.deferred.push((value.id(), Deferred::Bind(name)));
+            "function_item" | "function_signature_item" => {
+                let Some(parameters) = node.child_by_field_name("type_parameters") else {
+                    return;
+                };
+                let mut cursor = parameters.walk();
+                for parameter in parameters.named_children(&mut cursor) {
+                    let name = parameter.child_by_field_name("name");
+                    self.generics
+                        .extend(name.and_then(|name| source.get(name.byte_range())));
                 }
             }
-            // The variables of `if let` are not in scope in the `else` branch.
-            // Nothing else in a condition binds a variable that outlives it.
-            "if_expression" => {
-                if let Some(body) = node.child_by_field_name("consequence") {
-                    self.deferred
-                        .push((body.id(), Deferred::Forget(self.bound.len())));
+            // `impl Stack<T>` declares `T`; there is no `impl<T>`. A type
+            // argument that is a real type is taken for a parameter too, which
+            // only leaves a call open.
+            "impl_item" => {
+                let types = ["type", "trait"].map(|field| node.child_by_field_name(field));
+                let mut pending: Vec<(Node<'_>, bool)> = types
+                    .into_iter()
+                    .flatten()
+                    .map(|node| (node, false))
+                    .collect();
+                while let Some((node, argument)) = pending.pop() {
+                    if argument && node.kind() == "type_identifier" {
+                        self.generics.extend(source.get(node.byte_range()));
+                    }
+                    let arguments = node.child_by_field_name("type_arguments");
+                    let mut cursor = node.walk();
+                    pending.extend(
+                        node.named_children(&mut cursor)
+                            .map(|child| (child, argument || Some(child) == arguments)),
+                    );
                 }
             }
             _ => {}
@@ -301,17 +354,12 @@ impl<'a> Locals<'a> {
     /// opened one, was closed. In `let mean = mean(xs)` the call still reaches
     /// the function.
     pub(crate) fn leave(&mut self, node: Node<'_>, source: &'a str) {
-        while let Some((_, change)) = self.deferred.pop_if(|(id, _)| *id == node.id()) {
-            match change {
-                Deferred::Bind(name) => self.bound.push((name, None)),
-                Deferred::Forget(mark) => self.bound.truncate(mark),
-            }
-        }
-        let field = match node.kind() {
+        let kind = node.kind();
+        let field = match kind {
             "self_parameter" => {
                 let declared = node.child_by_field_name("type");
                 let type_name = declared.and_then(|declared| type_name(declared, source));
-                return self.bound.push(("self", type_name.map(Known::Declared)));
+                return self.bind("self", type_name.map(Known::Declared));
             }
             "parameter" | "closure_parameter" | "var_declaration" => "name",
             "let_declaration" | "let_condition" => "pattern",
@@ -320,18 +368,39 @@ impl<'a> Locals<'a> {
         let Some(pattern) = node.child_by_field_name(field) else {
             return;
         };
-        if pattern.kind() == "identifier" && node.kind() != "let_condition" {
-            let known = match node.child_by_field_name("type") {
-                Some(declared) => type_name(declared, source).map(Known::Declared),
-                None => node
-                    .child_by_field_name("value")
-                    .and_then(|value| constructed_type(value, source)),
-            };
-            self.bound
-                .extend(source.get(pattern.byte_range()).map(|name| (name, known)));
-        } else {
-            self.bind_pattern(pattern, source);
+        if pattern.kind() != "identifier" || kind == "let_condition" {
+            return self.bind_pattern(pattern, source);
         }
+        let known = match node.child_by_field_name("type") {
+            Some(declared) => self.stated(declared, kind, source),
+            None => node
+                .child_by_field_name("value")
+                .and_then(|value| constructed_type(value, source)),
+        };
+        if let Some(name) = source.get(pattern.byte_range()) {
+            self.bind(name, known);
+        }
+    }
+
+    /// What a written type says about a variable bound by a `binding` node.
+    /// Measured on the compiler's lowering, which is where a call is decided.
+    fn stated(&self, declared: Node<'_>, binding: &str, source: &'a str) -> Option<Known<'a>> {
+        let name = type_name(declared, source)?;
+        if self.generics.contains(&name) {
+            return None;
+        }
+        let local = matches!(binding, "let_declaration" | "var_declaration");
+        if local && is_primitive(declared) {
+            // A local of a narrower number is lowered as an i64 or an f64.
+            return matches!(name, "i64" | "f64").then_some(Known::Declared(name));
+        }
+        let loose = binding == "closure_parameter"
+            || is_refined(declared)
+            || (binding == "parameter" && name == "Self");
+        Some(match loose {
+            true => Known::Loose(name),
+            false => Known::Declared(name),
+        })
     }
 
     /// What is known about the variable that the call `callee` starts from.
@@ -341,25 +410,34 @@ impl<'a> Locals<'a> {
             Some(Callee::Method(receiver, _)) => receiver,
             _ => return Receiver::None,
         };
-        match self.bound.iter().rev().find(|(bound, _)| *bound == name) {
+        let slot = self.slots.get(name).and_then(|slots| slots.last());
+        match slot.and_then(|at| self.bound.get(*at)) {
             Some((_, Some(Known::Declared(type_name)))) => {
                 Receiver::Typed((*type_name).to_string())
             }
             Some((_, Some(Known::Constructed(type_name)))) => {
                 Receiver::Constructed((*type_name).to_string())
             }
+            Some((_, Some(Known::Loose(type_name)))) => Receiver::Loose((*type_name).to_string()),
             Some((_, None)) => Receiver::Untyped,
             None => Receiver::None,
         }
+    }
+
+    fn bind(&mut self, name: &'a str, known: Option<Known<'a>>) {
+        self.slots.entry(name).or_default().push(self.bound.len());
+        self.bound.push((name, known));
     }
 
     fn bind_pattern(&mut self, pattern: Node<'_>, source: &'a str) {
         let mut pending = vec![pattern];
         while let Some(node) = pending.pop() {
             match node.kind() {
-                "identifier" | "field_identifier" => self
-                    .bound
-                    .extend(source.get(node.byte_range()).map(|name| (name, None))),
+                "identifier" | "field_identifier" => {
+                    if let Some(name) = source.get(node.byte_range()) {
+                        self.bind(name, None);
+                    }
+                }
                 // In `P { x: a }` the field is `x` and the variable is `a`.
                 "field_pattern" => pending.extend(
                     node.child_by_field_name("pattern")
@@ -378,28 +456,63 @@ impl<'a> Locals<'a> {
     }
 }
 
+/// The node [`type_name`] reads the name from, and whether a refinement was
+/// passed on the way.
+fn named_type(mut node: Node<'_>) -> Option<(Node<'_>, bool)> {
+    let mut refined = false;
+    loop {
+        node = match node.kind() {
+            "refinement_type" => {
+                refined = true;
+                node.child_by_field_name("type")?
+            }
+            "reference_type" | "pointer_type" | "generic_type" => {
+                node.child_by_field_name("type")?
+            }
+            "scoped_type_identifier" => node.child_by_field_name("name")?,
+            "parenthesized_type" => node.named_child(0)?,
+            "knowledge_type" | "type_identifier" | "primitive_type" | "self_type" => {
+                return Some((node, refined));
+            }
+            _ => return None,
+        };
+    }
+}
+
+fn is_primitive(declared: Node<'_>) -> bool {
+    named_type(declared).is_some_and(|(node, _)| node.kind() == "primitive_type")
+}
+
+fn is_refined(declared: Node<'_>) -> bool {
+    named_type(declared).is_some_and(|(_, refined)| refined)
+}
+
 /// The type of `T { .. }` and of `T::new(..)`. Any other value has a type only
 /// the compiler knows.
 fn constructed_type<'a>(value: Node<'_>, source: &'a str) -> Option<Known<'a>> {
-    let (path, literal) = match value.kind() {
+    let name = match value.kind() {
         "struct_expression" => {
             let name = value.child_by_field_name("name")?;
-            (source.get(name.byte_range())?, true)
+            let path = strip_turbofish(source.get(name.byte_range())?.trim());
+            // The compiler refuses a module path here, so `Shape::Circle { .. }`
+            // is the variant `Circle` of the enum `Shape`.
+            let mut segments = path.rsplit("::");
+            let last = segments.next()?;
+            Known::Declared(segments.next().unwrap_or(last).trim())
         }
         "call_expression" => {
             let callee = source.get(value.child_by_field_name("function")?.byte_range())?;
             match Callee::parse(callee)? {
-                Callee::Path(prefix, "new") => (prefix, false),
+                Callee::Path(prefix, "new") => {
+                    Known::Constructed(prefix.rsplit("::").next()?.trim())
+                }
                 _ => return None,
             }
         }
         _ => return None,
     };
-    let name = strip_turbofish(path.trim()).rsplit("::").next()?.trim();
-    (!name.is_empty() && name.chars().all(is_word)).then_some(match literal {
-        true => Known::Declared(name),
-        false => Known::Constructed(name),
-    })
+    let (Known::Declared(text) | Known::Constructed(text) | Known::Loose(text)) = name;
+    (!text.is_empty() && text.chars().all(is_word)).then_some(name)
 }
 
 /// One `use` or `import` statement; the two keywords mean the same.
@@ -652,12 +765,15 @@ pub(crate) struct Callable<'a> {
     pub(crate) qual_name: &'a str,
     pub(crate) kind: SymbolKind,
     pub(crate) public: bool,
-    /// The name of the type it says it returns.
-    pub(crate) returns: Option<&'a str>,
+    /// The name of the type a function says it returns, or a module-level
+    /// variable is declared with.
+    pub(crate) stated_type: Option<&'a str>,
 }
 
 struct Module<'a> {
     functions: HashMap<&'a str, Vec<&'a Callable<'a>>>,
+    /// Module-level variables and constants, with the type they state.
+    globals: HashMap<&'a str, Option<&'a str>>,
     imports: Vec<ModuleImport>,
     /// Every module the compiler would load for this one, itself included.
     /// `None` when there are more than it can load.
@@ -723,8 +839,12 @@ impl<'a> CallScopes<'a> {
             .into_iter()
             .map(|(path, callables, imports)| {
                 let mut functions: HashMap<_, Vec<_>> = HashMap::new();
+                let mut globals = HashMap::new();
                 for callable in callables {
                     match callable.kind {
+                        SymbolKind::Constant | SymbolKind::Variable => {
+                            globals.insert(callable.name, callable.stated_type);
+                        }
                         SymbolKind::Function => {
                             functions.entry(callable.name).or_default().push(callable);
                             if callable.public {
@@ -783,6 +903,7 @@ impl<'a> CallScopes<'a> {
                     .collect();
                 let module = Module {
                     functions,
+                    globals,
                     imports,
                     closure: OnceCell::new(),
                 };
@@ -837,25 +958,42 @@ impl<'a> CallScopes<'a> {
             }
             Callee::Method(variable, name) => {
                 let type_name = match receiver {
-                    Receiver::Typed(type_name) | Receiver::Constructed(type_name)
+                    Receiver::Typed(type_name)
+                    | Receiver::Constructed(type_name)
+                    | Receiver::Loose(type_name)
                         if type_name != "Self" =>
                     {
                         type_name.as_str()
                     }
                     _ if variable == "self" => own_type?,
-                    Receiver::Typed(_) | Receiver::Constructed(_) => own_type?,
+                    Receiver::Typed(_) | Receiver::Constructed(_) | Receiver::Loose(_) => own_type?,
                     Receiver::Untyped => return None,
-                    // `State.get()` performs an operation of the effect `State`.
-                    Receiver::None if variable.chars().all(is_word) => variable,
+                    // A module-level variable, or `State.get()`, which performs
+                    // an operation of the effect `State`.
+                    Receiver::None if variable.chars().all(is_word) => {
+                        match module.globals.get(variable) {
+                            Some(stated) => (*stated)?,
+                            None => variable,
+                        }
+                    }
                     // The value of an expression: only the compiler knows its type.
                     Receiver::None => return None,
                 };
-                if matches!(receiver, Receiver::Constructed(_)) {
+                match receiver {
                     // `Factory::new()` may hand back a `Product`.
-                    let returns = self.method_of(path, module, type_name, "new")?.returns?;
-                    if returns != type_name && returns != "Self" {
+                    Receiver::Constructed(_) => {
+                        let new = self.method_of(path, module, type_name, "new")?;
+                        let returns = new.stated_type?;
+                        if returns != type_name && returns != "Self" {
+                            return None;
+                        }
+                    }
+                    Receiver::Loose(_)
+                        if module.functions.contains_key(name) || self.exported.contains(name) =>
+                    {
                         return None;
                     }
+                    _ => {}
                 }
                 Some(self.method_of(path, module, type_name, name)?.iri)
             }
@@ -979,6 +1117,10 @@ impl<'a> CallScopes<'a> {
     ) -> Option<&'a Callable<'a>> {
         // Most receivers are not a type of the repository.
         let of_type = self.methods.get(name)?.get(type_name)?;
+        let mut intrinsic = INTRINSIC_METHODS.iter();
+        if intrinsic.any(|(of, names)| *of == type_name && names.contains(&name)) {
+            return None;
+        }
         // `use gone::{Circle}`: the type is declared outside the index, and a
         // `Circle` found elsewhere is another type.
         let mut imports = module.imports.iter();
@@ -1048,7 +1190,7 @@ impl<'a> Callee<'a> {
             Some(Self::Path(strip_turbofish(prefix), name))
         } else {
             let receiver = before.strip_suffix('.')?;
-            Some(Self::Method(receiver.trim_end(), name))
+            Some(Self::Method(dereferenced(receiver.trim_end()), name))
         }
     }
 }
@@ -1066,6 +1208,28 @@ fn unwrap_parentheses(expr: &str) -> &str {
     match inner.contains(['.', '(', ')']) {
         true => expr,
         false => inner,
+    }
+}
+
+/// `(*c).f()`, `(&c).f()` and `(c).f()` call a method of the variable `c`.
+fn dereferenced(receiver: &str) -> &str {
+    let mut inner = receiver;
+    loop {
+        let unwrapped = inner
+            .strip_prefix('(')
+            .and_then(|rest| rest.strip_suffix(')'));
+        let borrowed = || {
+            let rest = inner.strip_prefix("&!").or_else(|| inner.strip_prefix('&'));
+            rest.or_else(|| inner.strip_prefix('*'))
+        };
+        match unwrapped.or_else(borrowed) {
+            Some(next) => inner = next.trim(),
+            None => break,
+        }
+    }
+    match !inner.is_empty() && inner.chars().all(is_word) {
+        true => inner,
+        false => receiver,
     }
 }
 
@@ -1246,6 +1410,10 @@ mod tests {
             ("apply::<fn(f64) -> f64>", Callee::Function("apply")),
             ("V::<fn() -> T>::new", Callee::Path("V", "new")),
             ("(f)", Callee::Function("f")),
+            ("(*c).f", Callee::Method("c", "f")),
+            ("(&!c).f", Callee::Method("c", "f")),
+            ("((c)).f", Callee::Method("c", "f")),
+            ("(a + b).f", Callee::Method("(a + b)", "f")),
             ("(( a::f ))", Callee::Path("a", "f")),
         ] {
             assert_eq!(Callee::parse(expr), Some(expected), "{expr}");
@@ -1262,7 +1430,8 @@ mod tests {
 
     /// Builds the scopes of a small program. Each callable is `Type::name` for
     /// a method, starts with `pub ` if it is public and ends with ` -> Type`
-    /// if it says what it returns.
+    /// if it says what it returns. `var name -> Type` is a module-level
+    /// variable.
     fn with_program<R>(
         program: &[(&str, &[&str], &[&str])],
         check: impl FnOnce(&CallScopes<'_>) -> R,
@@ -1291,13 +1460,15 @@ mod tests {
                             iri,
                             name: qual_name.rsplit("::").next().unwrap(),
                             qual_name,
-                            kind: if qual_name.contains("::") {
+                            kind: if declared.starts_with("var ") {
+                                SymbolKind::Variable
+                            } else if qual_name.contains("::") {
                                 SymbolKind::Method
                             } else {
                                 SymbolKind::Function
                             },
                             public: declared.starts_with("pub "),
-                            returns,
+                            stated_type: returns,
                         }
                     })
                     .collect()
@@ -1316,6 +1487,7 @@ mod tests {
 
     fn signature(declared: &str) -> (&str, Option<&str>) {
         let declared = declared.trim_start_matches("pub ");
+        let declared = declared.trim_start_matches("var ");
         match declared.split_once(" -> ") {
             Some((name, returns)) => (name, Some(returns)),
             None => (declared, None),
@@ -1568,6 +1740,83 @@ mod tests {
                 assert_eq!(run("Own"), Some("main.sio#Own::run"));
                 assert_eq!(run("Quiet"), None, "new does not say what it returns");
                 assert_eq!(run("Gone"), None, "no such type here");
+            },
+        );
+    }
+
+    #[test]
+    fn a_method_the_compiler_answers_itself_has_no_edge() {
+        with_program(
+            &[(
+                "main.sio",
+                &[
+                    "Seq::get",
+                    "Seq::describe",
+                    "Knowledge::unwrap",
+                    "Knowledge::grade",
+                ],
+                &[],
+            )],
+            |scopes| {
+                let call = |of: &str, callee| {
+                    let receiver = Receiver::Typed(of.to_string());
+                    scopes.resolve("main.sio", None, callee, &receiver)
+                };
+                assert_eq!(call("Seq", "s.get"), None, "the compiler's own sequence");
+                assert_eq!(call("Seq", "s.describe"), Some("main.sio#Seq::describe"));
+                assert_eq!(call("Knowledge", "k.unwrap"), None);
+                assert_eq!(
+                    call("Knowledge", "k.grade"),
+                    Some("main.sio#Knowledge::grade")
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn a_type_the_compiler_does_not_dispatch_on_gives_way_to_a_function() {
+        with_program(
+            &[
+                ("lib.sio", &["pub width"], &[]),
+                ("main.sio", &["A::tag", "A::width", "A::run"], &[]),
+            ],
+            |scopes| {
+                let call = |callee, of: &str| {
+                    let receiver = Receiver::Loose(of.to_string());
+                    scopes.resolve("main.sio", Some("A::run"), callee, &receiver)
+                };
+                assert_eq!(call("o.tag", "A"), Some("main.sio#A::tag"));
+                assert_eq!(call("o.tag", "Self"), Some("main.sio#A::tag"));
+                assert_eq!(
+                    call("o.width", "A"),
+                    None,
+                    "the program has a function `width`"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn a_module_level_variable_is_not_a_type() {
+        with_program(
+            &[(
+                "main.sio",
+                &[
+                    "A::size",
+                    "Counter::get",
+                    "Other::get",
+                    "var G -> A",
+                    "var H",
+                    "var Counter -> Other",
+                ],
+                &[],
+            )],
+            |scopes| {
+                let call = |callee| scopes.resolve("main.sio", None, callee, FREE);
+                assert_eq!(call("G.size"), Some("main.sio#A::size"));
+                assert_eq!(call("H.size"), None, "no type is written for H");
+                assert_eq!(call("Counter.get"), Some("main.sio#Other::get"));
+                assert_eq!(call("Counter::get"), Some("main.sio#Counter::get"));
             },
         );
     }

@@ -187,8 +187,9 @@ struct Definition {
     kind: SymbolKind,
     /// Declared `pub`. Only recorded for Sounio, whose call scoping needs it.
     public: bool,
-    /// The name of the declared result type. Only recorded for Sounio.
-    returns: Option<String>,
+    /// The type a function says it returns, or a module-level variable is
+    /// declared with. Only recorded for Sounio.
+    stated_type: Option<String>,
     start_line: usize,
     end_line: usize,
 }
@@ -748,7 +749,7 @@ fn build_graph_with_cache(
                     qual_name: &definition.qual_name,
                     kind: definition.kind,
                     public: definition.public,
-                    returns: definition.returns.as_deref(),
+                    stated_type: definition.stated_type.as_deref(),
                 })
                 .collect();
             (file, callables)
@@ -1465,7 +1466,7 @@ fn parse_sql_file_graph(
                 qual_name: name,
                 kind: SymbolKind::Module,
                 public: false,
-                returns: None,
+                stated_type: None,
                 start_line: line,
                 end_line: line,
             })
@@ -1511,7 +1512,7 @@ fn parse_kotlin_file_graph(
                 qual_name: name,
                 kind,
                 public: false,
-                returns: None,
+                stated_type: None,
                 start_line: line,
                 end_line: line,
             })
@@ -1551,7 +1552,7 @@ fn parse_rdf_file_graph(
             qual_name,
             kind: symbol.kind,
             public: false,
-            returns: None,
+            stated_type: None,
             start_line: symbol.line,
             end_line: symbol.line,
         });
@@ -1606,7 +1607,7 @@ struct Scope {
 struct OpenNode {
     scope: bool,
     owner: bool,
-    locals: Option<usize>,
+    locals: Option<crate::sounio::Mark>,
 }
 
 impl<'a> FileGraphWalker<'a> {
@@ -1761,8 +1762,8 @@ impl<'a> FileGraphWalker<'a> {
             qual_name,
             kind,
             public: self.language == SourceLanguage::Sounio && crate::sounio::is_public(node),
-            returns: (self.language == SourceLanguage::Sounio)
-                .then(|| crate::sounio::result_type(node, self.source))
+            stated_type: (self.language == SourceLanguage::Sounio)
+                .then(|| crate::sounio::stated_type(node, self.source))
                 .flatten()
                 .map(str::to_string),
             start_line,
@@ -4101,13 +4102,11 @@ fn main() -> i64 with IO {
                 ("built", "Circle::new", lib),
                 ("built", "Square::area", lib),
                 ("built", "make", lib),
-                // In the `else` branch `helper` is the function again and `c`
-                // is the parameter.
+                // The compiler keeps `helper` and `step` bound to the pattern
+                // and the loop variable until the block ends, and its type
+                // checker does not: no edge to either function.
                 ("chosen", "Square::area", lib),
-                ("chosen", "helper", app),
-                // The loop variable `step` starts after the range.
                 ("looped", "Square::count", lib),
-                ("looped", "step", app),
                 ("main", "built", app),
                 ("main", "chosen", app),
                 ("main", "exported", lib),
@@ -4126,6 +4125,122 @@ fn main() -> i64 with IO {
                 ("typed", "Circle::area", lib),
                 ("typed", "Square::area", lib),
                 ("wrapped", "helper", app),
+            ]
+        );
+    }
+
+    #[test]
+    fn sounio_receivers_the_compiler_does_not_dispatch_on_stay_open() {
+        let cache = graph_of(&[(
+            "app/main.sio",
+            SourceLanguage::Sounio,
+            "\
+struct A { v: i64 }
+struct Other { v: i64 }
+struct Circle { r: i64 }
+enum Shape {
+    Circle { r: i64 },
+    Square { s: i64 },
+}
+trait Sized2 {
+    fn size(self) -> i64
+}
+impl Sized2 for A {
+    fn size(self) -> i64 { 100 }
+}
+impl Sized2 for Other {
+    fn size(self) -> i64 { 200 }
+}
+impl Circle {
+    fn area(self) -> i64 { 100 }
+}
+impl Shape {
+    fn area(self) -> i64 { 200 }
+}
+impl A {
+    fn tag(self: &A) -> i64 { 1 }
+    fn width(self: &A) -> i64 { 3 }
+    fn twin(self: &A, o: &Self) -> i64 { o.tag() }
+    fn span(self: &A, o: &Self) -> i64 { o.width() }
+    fn same(self: &A, o: &A) -> i64 { o.tag() }
+}
+struct Pair<Other> { left: Other }
+impl Pair<Other> {
+    fn left_size(self: &Pair<Other>, o: Other) -> i64 { o.size() }
+}
+fn width(a: &A) -> i64 { 300 }
+var G: A = A { v: 1 }
+fn variant() -> i64 {
+    let s = Shape::Circle { r: 3 }
+    s.area()
+}
+fn measure<A: Sized2>(x: A) -> i64 { x.size() }
+fn on_global() -> i64 { G.tag() }
+fn through(c: &A) -> i64 { (*c).tag() }
+fn arms(x: A, o: Option<Other>) -> i64 {
+    match o {
+        Some(x) => x.v,
+        None => x.size(),
+    }
+}
+fn after_for(x: A) -> i64 {
+    var t = 0
+    for x in 0..3 { t = t + 1 }
+    x.size() + t
+}
+fn closure() -> i64 {
+    let f = |x: A| x.width()
+    f(A { v: 1 })
+}
+fn narrow() -> i64 {
+    let n: i32 = 1
+    n.size()
+}
+impl Sized2 for i32 {
+    fn size(self) -> i64 { 32 }
+}
+impl Sized2 for i64 {
+    fn size(self) -> i64 { 64 }
+}
+fn main() -> i64 with IO {
+    let a = A { v: 1 }
+    let b = A { v: 2 }
+    print_int(variant() + measure::<Other>(Other { v: 1 }) + on_global() + through(&a))
+    print_int(a.twin(&b) + a.span(&b) + closure() + narrow())
+    print_int(arms(A { v: 0 }, None) + after_for(A { v: 0 }))
+    0
+}
+",
+        )]);
+        let app = "app/main.sio";
+        assert_eq!(
+            resolved_calls(&cache),
+            [
+                // `o: &Self`: the compiler looks for a function called `tag`
+                // or `width` first, and there is a `width`.
+                ("A::same", "A::tag", app),
+                ("A::twin", "A::tag", app),
+                ("main", "A::span", app),
+                ("main", "A::twin", app),
+                ("main", "after_for", app),
+                ("main", "arms", app),
+                ("main", "closure", app),
+                ("main", "measure", app),
+                ("main", "narrow", app),
+                ("main", "on_global", app),
+                ("main", "through", app),
+                ("main", "variant", app),
+                // A module-level variable has the type written for it.
+                ("on_global", "A::tag", app),
+                // `(*c)` is the variable `c`.
+                ("through", "A::tag", app),
+                // `Shape::Circle { .. }` is a Shape, not the struct Circle.
+                ("variant", "Shape::area", app),
+                // Left open: `x.size()` in `measure`, whose `A` is a type
+                // parameter, as `Other` is in `impl Pair<Other>`; in `arms` and `after_for`, where the pattern and
+                // the loop variable still hide the parameter; in `closure`,
+                // whose typed parameter the compiler does not dispatch on; and
+                // `n.size()` in `narrow`, which runs the method of i64.
             ]
         );
     }
