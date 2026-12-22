@@ -4,8 +4,11 @@ fn main() {
     let mut c_config = cc::Build::new();
     c_config.std("c11").include(src_dir);
 
-    #[cfg(target_env = "msvc")]
-    c_config.flag("-utf-8");
+    // Asked of the compiler for the target; `cfg(target_env)` here would
+    // describe the host that runs this script.
+    if c_config.get_compiler().is_like_msvc() {
+        c_config.flag("-utf-8");
+    }
 
     for file in ["parser.c", "scanner.c"] {
         let path = src_dir.join(file);
