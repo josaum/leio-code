@@ -996,3 +996,73 @@ fn ready(a: bool, b: bool) -> i64 {
                   right: (break_expression)))))))
       (expression_statement
         (integer_literal)))))
+
+=============================================
+A newline before a comment keeps audit a name
+=============================================
+
+fn pick(x: i64, audit: i64, last: i64) -> i64 {
+    let y = x
+    /* two names, not an audit of y */ audit last
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (primitive_type))
+      (parameter
+        name: (identifier)
+        type: (primitive_type))
+      (parameter
+        name: (identifier)
+        type: (primitive_type)))
+    return_type: (primitive_type)
+    body: (block
+      (let_declaration
+        pattern: (identifier)
+        value: (identifier)
+        (block_comment))
+      (expression_statement
+        (identifier))
+      (expression_statement
+        (identifier)))))
+
+=============================================
+A newline inside a comment keeps audit a name
+=============================================
+
+fn pick(x: i64, audit: i64, last: i64) -> i64 {
+    let y = x /* the comment
+    ends here */ audit last
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (primitive_type))
+      (parameter
+        name: (identifier)
+        type: (primitive_type))
+      (parameter
+        name: (identifier)
+        type: (primitive_type)))
+    return_type: (primitive_type)
+    body: (block
+      (let_declaration
+        pattern: (identifier)
+        value: (identifier)
+        (block_comment))
+      (expression_statement
+        (identifier))
+      (expression_statement
+        (identifier)))))

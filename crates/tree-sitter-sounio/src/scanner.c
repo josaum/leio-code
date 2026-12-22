@@ -90,6 +90,21 @@ static bool consume_word(TSLexer *lexer, const char *word) {
     return !is_word(lexer->lookahead);
 }
 
+// `x audit Name`: the word, then a name on the same line. `audit` is an
+// ordinary name anywhere else. Leaves the lexer past the word and the blanks.
+static bool consume_infix_audit(TSLexer *lexer, bool mark) {
+    if (!consume_word(lexer, "audit")) {
+        return false;
+    }
+    if (mark) {
+        lexer->mark_end(lexer);
+    }
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
+        advance(lexer);
+    }
+    return is_word(lexer->lookahead);
+}
+
 // Called just past the opening `/*`. False if the comment never closes.
 static bool consume_block_comment(TSLexer *lexer, bool *newline) {
     unsigned depth = 1;
@@ -228,6 +243,9 @@ static uint8_t hidden_break(TSLexer *lexer, const bool *valid_symbols, uint32_t 
             return lexer->lookahead != '&' && lexer->lookahead != '=' && lexer->lookahead != '!' && is_tight(lexer)
                        ? LINE_BREAK
                        : 0;
+        // `x audit Name` holds on one line only, like a call and its `(`.
+        case 'a':
+            return valid_symbols[INFIX_AUDIT] && consume_infix_audit(lexer, false) ? LINE_BREAK : 0;
         default:
             return 0;
     }
@@ -360,16 +378,8 @@ bool tree_sitter_sounio_external_scanner_scan(void *payload, TSLexer *lexer, con
             lexer->result_symbol = INFIX_AMP;
             return true;
 
-        // `x audit Name`; `audit` is an ordinary name anywhere else.
         case 'a':
-            if (!valid_symbols[INFIX_AUDIT] || newline || !consume_word(lexer, "audit")) {
-                return false;
-            }
-            lexer->mark_end(lexer);
-            while (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
-                advance(lexer);
-            }
-            if (!is_word(lexer->lookahead)) {
+            if (!valid_symbols[INFIX_AUDIT] || newline || !consume_infix_audit(lexer, true)) {
                 return false;
             }
             lexer->result_symbol = INFIX_AUDIT;
