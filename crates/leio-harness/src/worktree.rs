@@ -1,5 +1,7 @@
 use anyhow::{Context, Result, bail};
+use fs2::FileExt;
 use serde::Serialize;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -9,6 +11,41 @@ pub struct WorktreeResult {
     pub repo_root: String,
     pub worktree_path: String,
     pub branch: Option<String>,
+}
+
+/// Exclusive use of a repository's worktree registry (`.git/worktrees`).
+///
+/// Git does not serialize `worktree add` against `worktree remove`: removing the
+/// last worktree deletes the registry directory, and an `add` running at that
+/// moment fails with "could not create directory". Parallel lanes, in this or
+/// another harness process, do exactly that.
+pub(crate) struct RegistryLock(File);
+
+impl RegistryLock {
+    pub(crate) fn acquire(repo_root: &Path) -> Result<Self> {
+        let common = git(repo_root, &["rev-parse", "--git-common-dir"])?;
+        // Relative to `repo_root` unless Git printed an absolute path.
+        let path = repo_root
+            .join(common.trim_end_matches(['\r', '\n']))
+            .join("leio-harness-worktrees.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("open {}", path.display()))?;
+        FileExt::lock_exclusive(&file).context("lock worktree registry")?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for RegistryLock {
+    fn drop(&mut self) {
+        // Explicit: a child being spawned on another thread may briefly share
+        // the descriptor, and closing ours alone would not release the lock.
+        let _ = FileExt::unlock(&self.0);
+    }
 }
 
 pub fn create(
@@ -40,6 +77,7 @@ pub fn create(
         &["show-ref", "--verify", "--quiet", &branch_ref],
     )?;
     let worktree_string = worktree_path.to_string_lossy().into_owned();
+    let _registry = RegistryLock::acquire(&repo_root)?;
     if exists {
         git(&repo_root, &["worktree", "add", &worktree_string, branch])?;
     } else {
@@ -119,6 +157,7 @@ pub fn retire(
     let worktree_string = worktree_path.to_string_lossy().into_owned();
     // `.leio-code/` is untracked tool cache: `worktree remove` still refuses
     // without --force even when our dirty check ignores it.
+    let _registry = RegistryLock::acquire(&repo_root)?;
     git(
         &repo_root,
         &["worktree", "remove", "--force", &worktree_string],

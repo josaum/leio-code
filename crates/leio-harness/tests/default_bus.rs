@@ -35,7 +35,7 @@ impl Fixture {
     }
     fn start(&self, id: &str, script: &str, args: &[&str]) -> Child {
         let spec = self.root().join(format!("{id}.json"));
-        fs::write(&spec, serde_json::to_vec(&json!({"runId":id,"argv":["/bin/sh","-c",script],"cwd":self.root(),"outputDir":self.root().join("runs"),"timeoutMs":5000,"killGraceMs":20})).unwrap()).unwrap();
+        fs::write(&spec, serde_json::to_vec(&json!({"runId":id,"argv":["/bin/sh","-c",script],"cwd":self.root(),"outputDir":self.root().join("runs"),"timeoutMs":60000,"killGraceMs":20})).unwrap()).unwrap();
         self.command()
             .args(["run", "--spec"])
             .arg(spec)
@@ -52,6 +52,24 @@ impl Fixture {
                 nix::unistd::Pid::from_raw(pid),
                 nix::sys::signal::Signal::SIGTERM,
             );
+        }
+    }
+    /// Stop the bus and wait until its process has released everything a new
+    /// one needs: both locks and the listening socket.
+    fn stop_bus_and_wait(&self) {
+        self.stop_bus();
+        let bus = self.root().join("bus");
+        let free = |name: &str| {
+            let file = fs::File::open(bus.join(name)).unwrap();
+            fs2::FileExt::try_lock_exclusive(&file).is_ok()
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !(free("bus.socket.lock")
+            && free("bus.lock")
+            && std::os::unix::net::UnixStream::connect(bus.join("bus.sock")).is_err())
+        {
+            assert!(Instant::now() < deadline, "bus did not stop");
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 }
@@ -85,9 +103,8 @@ async fn concurrent_default_starters_share_bus_and_recover_durable_rows() {
     let mut client = BusClient::connect(&addr).await.unwrap();
     let before = client.list(None).await.unwrap();
     assert_eq!(before.len(), 4);
-    f.stop_bus();
     drop(client);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    f.stop_bus_and_wait();
     passed(f.start("c", "true", &[]));
     let after = BusClient::connect(&addr)
         .await
@@ -123,13 +140,19 @@ fn offline_is_explicit_and_configured_failure_prevents_work() {
 #[test]
 fn lost_bus_marks_run_infra_error_and_exits_nonzero() {
     let f = Fixture::new();
-    let child = f.start("lost", "touch started; sleep 0.5; echo completed", &[]);
+    // The run cannot finish before the bus is gone.
+    let child = f.start(
+        "lost",
+        "touch started; until test -e bus-stopped; do sleep 0.05; done; echo completed",
+        &[],
+    );
     let deadline = Instant::now() + Duration::from_secs(10);
     while !f.root().join("started").exists() {
         assert!(Instant::now() < deadline, "run did not start");
         std::thread::sleep(Duration::from_millis(20));
     }
-    f.stop_bus();
+    f.stop_bus_and_wait();
+    fs::write(f.root().join("bus-stopped"), "").unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(!output.status.success());
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -159,6 +182,71 @@ fn git(repo: &Path, args: &[&str]) {
     );
 }
 
+/// Git deletes `.git/worktrees` with the last worktree, and a `worktree add`
+/// running at that moment fails. The `git` on PATH here holds each registry
+/// change open and fails one that overlaps another, so the outcome does not
+/// depend on hitting that window.
+#[test]
+fn parallel_lanes_never_change_the_worktree_registry_at_once() {
+    let f = Fixture::new();
+    let repo = f.root().join("repo");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Harness test"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "fixture"]);
+    let shim = r#"#!/bin/sh
+case "$3 $4" in
+"worktree add" | "worktree remove")
+    mkdir "$REGISTRY_BUSY" || { echo "overlapping worktree $4" >&2; exit 1; }
+    sleep 0.3
+    "$REAL_GIT" "$@"
+    status=$?
+    rmdir "$REGISTRY_BUSY"
+    exit $status ;;
+esac
+exec "$REAL_GIT" "$@"
+"#;
+    // Written by a child process: a descriptor open for writing in this one
+    // could leak into another test's fork and make the exec fail (ETXTBSY).
+    let setup = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "mkdir shim && printf '%s' \"$0\" > shim/git && chmod +x shim/git && command -v git",
+            shim,
+        ])
+        .current_dir(f.root())
+        .output()
+        .unwrap();
+    assert!(setup.status.success());
+    let real_git = String::from_utf8(setup.stdout).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let lanes: Vec<Value> = ["a", "b", "c"]
+        .iter()
+        .map(|id| json!({"agentId":id,"task":"write artifact","argv":["/bin/sh","-c","echo x > x.txt"]}))
+        .collect();
+    let spec = f.root().join("day.json");
+    fs::write(&spec, serde_json::to_vec(&json!({"goal":"registry", "repo":repo,"worktreeRoot":f.root().join("worktrees"),"outputDir":f.root().join("day-runs"),"parallel":true,"timeoutMs":60000,"lanes":lanes})).unwrap()).unwrap();
+    let output = f
+        .command()
+        .args(["day", "--no-bus", "--spec"])
+        .arg(&spec)
+        .env(
+            "PATH",
+            format!("{}:{path}", f.root().join("shim").display()),
+        )
+        .env("REAL_GIT", real_git.trim())
+        .env("REGISTRY_BUSY", f.root().join("registry-busy"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
 #[tokio::test]
 async fn day_parallel_defaults_deliver_results_and_bus_loss_fails_day() {
     let f = Fixture::new();
@@ -171,7 +259,7 @@ async fn day_parallel_defaults_deliver_results_and_bus_loss_fails_day() {
     git(&repo, &["add", "README"]);
     git(&repo, &["commit", "-qm", "fixture"]);
     let spec = f.root().join("day.json");
-    let mut value = json!({"goal":"default-on lanes", "repo":repo,"worktreeRoot":f.root().join("worktrees"),"outputDir":f.root().join("day-runs"),"parallel":true,"timeoutMs":10000,"lanes":[
+    let mut value = json!({"goal":"default-on lanes", "repo":repo,"worktreeRoot":f.root().join("worktrees"),"outputDir":f.root().join("day-runs"),"parallel":true,"timeoutMs":60000,"lanes":[
         {"agentId":"a","task":"write artifact","argv":["/bin/sh","-c","test -n \"$LEIO_HARNESS_BUS\" && echo a > a.txt"]},
         {"agentId":"b","task":"write artifact","argv":["/bin/sh","-c","test -n \"$LEIO_HARNESS_BUS\" && echo b > b.txt"]}
     ]});
@@ -182,10 +270,12 @@ async fn day_parallel_defaults_deliver_results_and_bus_loss_fails_day() {
         .arg(&spec)
         .output()
         .unwrap();
+    // The reason a lane failed is in the report on stdout.
     assert!(
         output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["passed"], 2);

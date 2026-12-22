@@ -188,16 +188,19 @@ fn status_name(status: &RunStatus) -> &'static str {
 /// touches user work. `git worktree remove` itself validates the path is a
 /// registered worktree, so a stray path is a harmless no-op.
 pub fn discard_worktree(repo_root: &Path, worktree_path: &Path, branch: &str) {
-    let _ = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args([
-            "worktree",
-            "remove",
-            "--force",
-            worktree_path.to_str().unwrap_or_default(),
-        ])
-        .status();
+    {
+        let _registry = worktree::RegistryLock::acquire(repo_root);
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args([
+                "worktree",
+                "remove",
+                "--force",
+                worktree_path.to_str().unwrap_or_default(),
+            ])
+            .status();
+    }
     let _ = git(repo_root, &["branch", "-D", branch]);
 }
 
