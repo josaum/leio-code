@@ -13,6 +13,7 @@ All notable changes to LEIO Code. Format follows [Keep a Changelog](https://keep
 ### Fixed
 
 - A very deeply nested file can no longer overflow the stack and abort indexing or `export code-graph`.
+- `make install` and the other `make` targets run where `/bin/sh` is not bash (Debian, Ubuntu). They stopped at `set: Illegal option -o pipefail`.
 - A file with a source extension that is not valid UTF-8 no longer fails the whole index. It is listed with no symbols and reported as skipped.
 - `export code-graph` no longer slows down with the square of the nesting depth around a string literal in Python, JavaScript and TypeScript: a 12 KB chain of 2,000 concatenated strings took 51 s and takes 0.02 s.
 - `graph importers-of app.go` (or `app.c`, `app.sio`) reports the importers of the Python module `app.go` when the index holds that module and no such file. It used to report every importer of the package `app`.

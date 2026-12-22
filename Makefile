@@ -1,5 +1,8 @@
 .PHONY: install verify coverage package-plugin package-mcpb harness-verify public-check public-plan public-stage public-publish hooks
 
+# The recipes use `set -o pipefail`, which `sh` does not have everywhere.
+SHELL := /bin/bash
+
 CARGO_TARGET_DIR ?= target
 DEST_DIR ?= $(HOME)/.cargo/bin
 PUBLIC_TREE ?= ../leio-code
