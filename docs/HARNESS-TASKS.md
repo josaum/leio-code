@@ -34,6 +34,11 @@ stored PID alone does not establish running work. Lost supervision produces a
 failed/interrupted view, never a false running state. Cancellation before
 dispatch prevents spawn. Timeouts and spawn errors become terminal results.
 
+`submit` waits about one second for the worker to start and then returns the
+current status, whatever it is. On a busy machine that can be `queued` with a
+null `supervisorPid` or `running` with a null `workerPid`. The run is recorded
+and will be dispatched; poll `status` with the returned run ID for those fields.
+
 Only one task may execute per canonical repository directory at a time. Another
 submission becomes blocked rather than sharing the checkout. Use explicit Git
 worktrees for independent concurrent tasks. Submission requires a clean Git

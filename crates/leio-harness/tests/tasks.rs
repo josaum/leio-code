@@ -66,38 +66,57 @@ fn submit(repo: &Path, worker: Value, verify: Value, timeout: u64) -> Value {
         ],
     )
 }
-fn wait(repo: &Path, id: &str) -> Value {
+fn finished(v: &Value) -> bool {
+    matches!(
+        v["state"].as_str(),
+        Some("succeeded" | "failed" | "cancelled" | "blocked")
+    )
+}
+/// Poll `task status` until `ready` accepts it. `submit` may return before the
+/// supervisor has dispatched the task, so nothing it writes later can be read
+/// from the submission result.
+fn wait_until(repo: &Path, id: &str, what: &str, ready: impl Fn(&Value) -> bool) -> Value {
     let until = Instant::now() + Duration::from_secs(15);
     loop {
         let v = cli(repo, &["status", "--run-id", id]);
-        if matches!(
-            v["state"].as_str(),
-            Some("succeeded" | "failed" | "cancelled" | "blocked")
-        ) {
+        if ready(&v) {
             return v;
         }
-        assert!(Instant::now() < until, "timed out: {v}");
+        assert!(
+            Instant::now() < until && !finished(&v),
+            "no {what} before the task ended or 15 s passed: {v}"
+        );
         std::thread::sleep(Duration::from_millis(30));
     }
+}
+fn wait(repo: &Path, id: &str) -> Value {
+    wait_until(repo, id, "terminal state", finished)
 }
 #[test]
 fn task_change_verification_activity_and_event_pagination() {
     let repo = fixture();
+    // The worker runs until the test has seen it running.
+    let gate = TempDir::new().unwrap();
+    let release = gate.path().join("release");
     let s = submit(
         repo.path(),
         json!([
             "sh",
             "-c",
-            "printf 'working\\n'; sleep .2; printf 'after\\n' > code.txt"
+            "printf 'working\\n'; until test -e \"$0\"; do sleep .05; done; printf 'after\\n' > code.txt",
+            release
         ]),
         json!(["sh", "-c", "test \"$(cat code.txt)\" = after"]),
-        3000,
+        60_000,
     );
     let id = s["runId"].as_str().unwrap();
-    let running = cli(repo.path(), &["status", "--run-id", id]);
+    let running = wait_until(repo.path(), id, "worker pid", |v| {
+        v["workerPid"].is_number()
+    });
     assert_eq!(running["state"], "running");
     assert_eq!(running["supervisorAlive"], true);
     assert!(running["workerPid"].is_number());
+    std::fs::write(&release, "").unwrap();
     let r = wait(repo.path(), id);
     assert_eq!(r["state"], "succeeded");
     assert_eq!(r["verificationResult"]["status"], "passed");
@@ -140,15 +159,15 @@ fn task_failures_spawn_timeout_and_verification_are_terminal() {
                 "echo 'HTTP 401 provider authentication rejected' >&2; exit 1"
             ]),
             json!(["true"]),
-            3000,
+            60_000,
         ),
         (
             json!(["/nonexistent/harness-worker"]),
             json!(["true"]),
-            3000,
+            60_000,
         ),
         (json!(["sleep", "30"]), json!(["true"]), 100),
-        (json!(["true"]), json!(["false"]), 3000),
+        (json!(["true"]), json!(["false"]), 60_000),
     ] {
         let repo = fixture();
         let auth_failure = worker.to_string().contains("HTTP 401");
@@ -167,12 +186,17 @@ fn cancel_terminates_worker_descendants_and_blocks_checkout_sharing() {
     let repo = fixture();
     let s = submit(
         repo.path(),
-        json!(["sh", "-c", "sleep 30 & echo $!; wait"]),
+        json!(["sh", "-c", "sleep 300 & echo $!; wait"]),
         json!(["true"]),
         60000,
     );
     let id = s["runId"].as_str().unwrap();
-    let other = submit(repo.path(), json!(["true"]), json!(["true"]), 3000);
+    // Once the worker has printed the descendant's pid, the task owns the
+    // checkout and there is a process tree to cancel.
+    wait_until(repo.path(), id, "worker output", |v| {
+        v["lastOutputAtMs"].is_number()
+    });
+    let other = submit(repo.path(), json!(["true"]), json!(["true"]), 60_000);
     assert_eq!(
         wait(repo.path(), other["runId"].as_str().unwrap())["state"],
         "blocked"
@@ -181,17 +205,22 @@ fn cancel_terminates_worker_descendants_and_blocks_checkout_sharing() {
     let r = wait(repo.path(), id);
     assert_eq!(r["state"], "cancelled");
     let pid = std::fs::read_to_string(r["workerResult"]["stdoutPath"].as_str().unwrap()).unwrap();
-    if let Ok(pid) = pid.trim().parse::<i32>() {
-        // A killed child can briefly remain a zombie until the OS reaps it.
+    let pid: i32 = pid.trim().parse().unwrap();
+    // The signal has been sent, but a busy machine may take a while to run the
+    // descendant's exit. It sleeps far longer than this deadline, so only the
+    // cancellation can end it. A killed child can remain a zombie until reaped.
+    let until = Instant::now() + Duration::from_secs(15);
+    loop {
         let out = Command::new("ps")
             .args(["-o", "stat=", "-p", &pid.to_string()])
             .output()
             .unwrap();
         let stat = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            stat.trim().is_empty() || stat.trim().starts_with('Z'),
-            "descendant alive: {stat}"
-        );
+        if stat.trim().is_empty() || stat.trim().starts_with('Z') {
+            break;
+        }
+        assert!(Instant::now() < until, "descendant alive: {stat}");
+        std::thread::sleep(Duration::from_millis(30));
     }
 }
 #[test]
@@ -199,7 +228,10 @@ fn lost_supervision_is_never_reported_running_and_cannot_signal_reused_pid() {
     let repo = fixture();
     let s = submit(repo.path(), json!(["sleep", "30"]), json!(["true"]), 60000);
     let id = s["runId"].as_str().unwrap();
-    let owner = s["supervisorPid"].as_u64().unwrap();
+    let running = wait_until(repo.path(), id, "supervisor and worker pids", |v| {
+        v["supervisorPid"].is_number() && v["workerPid"].is_number()
+    });
+    let owner = running["supervisorPid"].as_u64().unwrap();
     assert!(
         Command::new("kill")
             .args(["-KILL", &owner.to_string()])
@@ -207,7 +239,16 @@ fn lost_supervision_is_never_reported_running_and_cannot_signal_reused_pid() {
             .unwrap()
             .success()
     );
-    std::thread::sleep(Duration::from_millis(150));
+    // The kernel releases the supervisor's lock when it is really gone. From
+    // that moment the very first status must report the loss.
+    let lock =
+        std::fs::File::open(Path::new(s["runDir"].as_str().unwrap()).join("owner.lock")).unwrap();
+    let until = Instant::now() + Duration::from_secs(15);
+    while fs2::FileExt::try_lock_exclusive(&lock).is_err() {
+        assert!(Instant::now() < until, "supervisor survived SIGKILL");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(lock);
     let r = cli(repo.path(), &["status", "--run-id", id]);
     assert_eq!(r["state"], "failed");
     assert_eq!(r["phase"], "interrupted");
@@ -282,7 +323,7 @@ fn new_files_are_archived_and_sidecars_need_no_gitignore() {
         repo.path(),
         json!(["sh", "-c", "printf 'new code\\n' > 'new file.txt'"]),
         json!(["test", "-f", "new file.txt"]),
-        3000,
+        60_000,
     );
     let r = wait(repo.path(), s["runId"].as_str().unwrap());
     assert_eq!(r["state"], "succeeded");
