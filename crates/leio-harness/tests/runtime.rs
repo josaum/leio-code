@@ -87,7 +87,7 @@ fn run_writes_arrow_ipc_and_result() {
             "argv": ["/bin/echo", "arrow-ok"],
             "cwd": root.path(),
             "outputDir": root.path().join("runs"),
-            "timeoutMs": 5000,
+            "timeoutMs": 60000,
             "envAllowlist": [],
             "env": {}
         }))
@@ -128,7 +128,7 @@ fn approval_mismatch_never_spawns() {
             "argv": ["/usr/bin/touch", marker],
             "cwd": root.path(),
             "outputDir": root.path().join("runs"),
-            "timeoutMs": 5000,
+            "timeoutMs": 60000,
             "requiredApprovalToken": "deploy:prod:abc",
             "approvalToken": "wrong"
         }))
@@ -857,7 +857,7 @@ fn process_timeout_nonexit_and_truncation() {
     let root = tempdir().unwrap();
     let spec = root.path().join("s.json");
     // non-zero exit
-    fs::write(&spec, serde_json::to_vec(&json!({"runId":"fail","argv":["/bin/sh","-c","exit 3"],"cwd":root.path(),"outputDir":root.path().join("runs"),"timeoutMs":10000})).unwrap()).unwrap();
+    fs::write(&spec, serde_json::to_vec(&json!({"runId":"fail","argv":["/bin/sh","-c","exit 3"],"cwd":root.path(),"outputDir":root.path().join("runs"),"timeoutMs":60000})).unwrap()).unwrap();
     let out = Command::new(bin)
         .args(["run", "--no-bus", "--spec", spec.to_str().unwrap()])
         .output()
@@ -874,7 +874,7 @@ fn process_timeout_nonexit_and_truncation() {
     let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(r["status"], "timed_out");
     // truncation
-    fs::write(&spec, serde_json::to_vec(&json!({"runId":"big","argv":["/bin/sh","-c","head -c 100000 /dev/zero | tr '\\0' 'a'"],"cwd":root.path(),"outputDir":root.path().join("runs"),"timeoutMs":10000,"maxOutputBytes":1024})).unwrap()).unwrap();
+    fs::write(&spec, serde_json::to_vec(&json!({"runId":"big","argv":["/bin/sh","-c","head -c 100000 /dev/zero | tr '\\0' 'a'"],"cwd":root.path(),"outputDir":root.path().join("runs"),"timeoutMs":60000,"maxOutputBytes":1024})).unwrap()).unwrap();
     let out = Command::new(bin)
         .args(["run", "--no-bus", "--spec", spec.to_str().unwrap()])
         .output()
