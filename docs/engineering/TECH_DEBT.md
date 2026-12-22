@@ -2,7 +2,7 @@
 
 Point-in-time register of consciously accepted (`Deliberate / Prudent`) and discovered (`Inadvertent`) debt using Martin Fowler's Quadrant. `Deliberate / Reckless` debt is rejected. Every new `TODO(TD-NNN)` in code MUST map here.
 
-## Active Entries (`TD-001`–`TD-008`)
+## Active Entries (`TD-001`–`TD-009`)
 
 ### `TD-001` — Broken Relative Link in ICSE Paper (`papers/leio-code-icse/PAPER.md`)
 - **Status:** `Closed` (`2026-12-14` — updated `../../src/graph.rs` to `../../src/code_graph.rs`; `check_doc_links.py` now exits `0`)
@@ -82,4 +82,14 @@ Point-in-time register of consciously accepted (`Deliberate / Prudent`) and disc
 - **Affected Files:** `src/jsonld.rs`, `mcp/contracts/context.jsonld`, `Cargo.toml`
 - **Ongoing Cost:** Cannot emit RDF 1.2 JSON-LD `@version: 1.2` native syntax yet.
 - **Repayment Trigger:** Upstream `oxjsonld` / `oxigraph` release supporting JSON-LD 1.2 (`M3`).
+- **Owner / Target Milestone:** `@josaum` · Milestone `M3`
+
+### `TD-009` — Sounio Call Edges the Code Graph Leaves Out
+- **Status:** `Open`
+- **Date / Ref:** `2026-12-22` · Sounio language support (`src/sounio.rs`)
+- **Fowler Quadrant:** `Deliberate / Prudent`
+- **Rationale:** A Sounio `calls` edge is written only when the source decides it. Four shapes the compiler resolves are left unresolved instead of guessed: a method call on a value whose type is not written at its binding (`let x = make()`, a pattern variable, a call chain, `self.field.m()`); a bare `extern fn` without `pub` reached through a named import; `perform GPU.launch(..)(..)`, where the grammar ends the `perform` at the first call; and `Declaration(Class(X))` ontology axioms, which produce no symbol.
+- **Affected Files:** `src/sounio.rs`, `crates/tree-sitter-sounio/grammar.js`
+- **Ongoing Cost:** Callers and impact queries under-report method calls in Sounio code; the edges that are reported are not affected.
+- **Repayment Trigger:** Field and return types in the receiver lookup (needs the declared types of struct fields and function results in `CallScopes`).
 - **Owner / Target Milestone:** `@josaum` · Milestone `M3`

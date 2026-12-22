@@ -89,7 +89,7 @@ that matches the table below.
   "@type": "Symbol",                    // JSON-LD only
   "name": "foo",
   "kind": "function",                   // function|class|struct|enum|trait|...
-  "language": "rust",                   // rust|python|javascript|typescript|csharp|razor|go|c|cpp|bash|java|kotlin|html|css|swift|sql|...
+  "language": "rust",                   // rust|python|javascript|typescript|csharp|razor|go|c|cpp|bash|java|kotlin|html|css|swift|sql|sounio|...
   "path": "src/foo.rs",
   "line": 42,
   "qual_name": "Foo::method"            // optional; None for top-level
@@ -802,10 +802,21 @@ incidence-builder contract and the design rationale.
 |---|---|---|
 | `graph.nq` | N-Quads | RDF graph: stable `symbol` URNs, revision-keyed `symbol-occurrence` URNs; predicates include `rdf:type`, `prov:specializationOf`, `containsSymbol`, `importsPath`, `callsName`, and resolved `calls` edges. Default vocabulary `https://example.local/leio/code#`; override with `LEIO_CODE_RDF_NAMESPACE` or `[rdf] namespace`. |
 | `query-cache.json` | JSON | flat `CodeGraphQueryCache` for `crate::graph_query` hot-path lookup (see `src/code_graph.rs`): `symbols{}`, `files{}`, `file_imports{}`, `callers_by_symbol{}`, `callees_by_symbol{}`, `callsites_by_symbol{}`, `file_symbols{}`, plus name/qual-name reverse indexes. Keyed on `revision`. |
-| `manifest.json` | JSON | `version: 4`, `query_cache_version: 6`, `repo_root`, `indexed_at`, `exported_at`, `revision`, `graph_iri` (e.g. `urn:leio:graph:code:<repo>:<revision>`), file/symbol/occurrence/import/call counts, `language_counts{}`, `parse_warning_count`, `source_fingerprint` (sha256 over file path+mtime+language tuples), `code_namespace`. |
+| `manifest.json` | JSON | `version: 6`, `query_cache_version: 11`, `repo_root`, `indexed_at`, `exported_at`, `revision`, `graph_iri` (e.g. `urn:leio:graph:code:<repo>:<revision>`), file/symbol/occurrence/import/call counts, `language_counts{}`, `parse_warning_count`, `source_fingerprint` (sha256 over file path+mtime+language tuples), `code_namespace`. |
 
-Languages parsed: Rust, Python, JavaScript, TypeScript, TSX. Files in
-other languages are skipped.
+Languages parsed: Rust, Python, JavaScript, TypeScript, TSX, C#, Razor, Go, C,
+C++, Bash, Java, Kotlin, HTML, CSS, Swift, SQL, RDF, and Sounio. Files in other
+languages are skipped.
+
+A `calls` edge means the callee resolved to one definition. For most languages
+that is the only callable of that name in the repository. For Sounio it is the
+one the compiler's scoping rules reach from the calling file: its own functions,
+then named imports, then whole-module imports, following `pub use`. A method
+call resolves through the type of its receiver, and only when the source states
+that type: a typed parameter or `let`, a struct literal, `T::new(..)`, or
+`self`. Calls to builtins, to private functions of other files, on values whose
+type only the compiler knows, through imports of files outside the index, and
+to names that stay ambiguous keep only their `callsName` literal.
 
 **Envelope (excerpt):**
 

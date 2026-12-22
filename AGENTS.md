@@ -40,6 +40,7 @@ python3 .agents/scripts/validate_swe_os.py --strict
 
 - `src/` — `leio-code` Rust CLI/lib (indexer, code graph, FCA lattice, knowledge/ontology, JSON-LD, Arrow IPC, doctors, nav, watcher).
 - `crates/leio-harness/` & `crates/leio-knowledge-core/` — Arrow Flight `SemanticBus` + SHM ABI v2 + `EmbeddingGEPA`/`SIGReg` harness, and embeddable Oxigraph `0.5.10` formal knowledge core.
+- `crates/tree-sitter-sounio/` — Sounio (`.sio`) grammar. Edit `grammar.js` and `src/scanner.c`; `src/parser.c` is generated (see its `README.md`).
 - `mcp/` & `apps-sdk/` — 19-tool local stdio MCP server and hosted Streamable HTTP Apps SDK adapter.
 - `skills/`, `agents/`, `hooks/`, `packaging/`, `tools/leio-self-doctors/` — Plugin routing skills, doctor subagents, SessionStart hook, multi-host packaging, and repo-local native doctors.
 - `docs/{engineering,adr,research}/`, `papers/`, `benchmarks/`, `.agents/` — Living Engineering OS governance, ICSE/ICLR manuscripts, evaluation suites, scoped rules, hooks, and validator.

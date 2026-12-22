@@ -36,6 +36,7 @@
 | `src/` (`leio-code`) | Core Rust library & CLI: indexer, bounded context, cross-language code graph, FCA lattice, ontology/knowledge, JSON-LD 1.1 PROV, Arrow IPC, 9 built-in doctors, nav, watcher |
 | `crates/leio-harness/` | Multi-agent runtime: Arrow Flight `SemanticBus`, SHM ABI v2 ring, spherical `EmbeddingGEPA`, Epps–Pulley `SIGReg` gate, fail-closed Pareto integration gate, worktrees/leases |
 | `crates/leio-knowledge-core/` | Embeddable Oxigraph `0.5.10` (`rdf-12`) formal store + anchored-or-refuse SPARQL envelope |
+| `crates/tree-sitter-sounio/` | tree-sitter grammar for Sounio (`.sio`); versioned on its own, independent of the release version |
 | `tools/leio-self-doctors/` | Excluded crate implementing repo-local native doctors (`self-contract`, `leio-release-coherence`) |
 | `mcp/` & `apps-sdk/` | 19-tool local stdio MCP server (`@leio/leio-code-mcp`) and hosted Streamable HTTP Apps SDK adapter (`@leio/leio-code-apps-sdk`) |
 | `skills/`, `agents/`, `hooks/`, `packaging/` | Canonical routing skills (`skills/registry.toml`), doctor subagents, SessionStart hook, multi-host packaging (`npm`, `python`, `windows`, `.mcpb`, `register-mcp.js`) |
