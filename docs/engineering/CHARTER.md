@@ -11,7 +11,7 @@
 
 - **Title:** `LEIO Code` — Local Code Graph, Navigation & JSON-LD Evidence MCP
 - **Repository:** [`https://github.com/josaum/leio-code`](https://github.com/josaum/leio-code) *(public export; see [`docs/PUBLIC-SOURCE.md`](../PUBLIC-SOURCE.md))*
-- **Version / Toolchain / License:** `2.7.3` · Rust `1.98.1` (Edition `2024`) · Node `>=22.0.0` · Dual `MIT OR Apache-2.0`
+- **Version / Toolchain / License:** `2.8.0` · Rust `1.98.1` (Edition `2024`) · Node `>=22.0.0` · Dual `MIT OR Apache-2.0`
 - **North-Star Vision:** Give coding agents a fast, deterministic, bounded map of local repositories via an indexed Rust code graph, stateful navigation sessions, executable doctors, anchored-or-refuse Oxigraph SPARQL knowledge, Arrow Flight `SemanticBus` multi-agent orchestration, and offline JSON-LD 1.1 + W3C PROV evidence.
 - **Explicit Non-Goals:**
   1. Never expose local execution tools (`conversation`, `task`, `nav`, `export`, `watch`, `knowledge`, `kb`, `init`, `index`, `verify`) on the hosted Apps SDK surface (`INV-006`).
