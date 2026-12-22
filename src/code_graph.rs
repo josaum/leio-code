@@ -5,7 +5,7 @@
 //!   `symbol-occurrence` URNs; captures `containsSymbol`, `importsPath`,
 //!   `callsName`, and uniquely-resolved `calls` edges across Rust, Python,
 //!   JavaScript, TypeScript, TSX, C#, Razor, Go, C, C++, Bash, Java, Kotlin,
-//!   HTML, CSS, Swift, SQL, and RDF/OWL (`owl:imports`).
+//!   HTML, CSS, Swift, SQL, Sounio, and RDF/OWL (`owl:imports`).
 //! - `manifest.json` — versioned summary with revision, IRI, counts, and a
 //!   source fingerprint so consumers can detect staleness cheaply.
 //! - `query-cache.json` — flattened JSON view (`CodeGraphQueryCache`) keyed
@@ -38,7 +38,9 @@ use crate::model::{
 };
 
 // Version 5 separates declarations that previously shared a symbol identity.
-const CODE_GRAPH_VERSION: u32 = 5;
+// Version 6 adds Sounio, and names the function in a Rust `f::<T>()` call
+// instead of its type argument.
+const CODE_GRAPH_VERSION: u32 = 6;
 /// Query-cache schema version. Bump when cache fields or importer index keys
 /// change so stale `query-cache.json` files force a rebuild.
 ///
@@ -46,7 +48,9 @@ const CODE_GRAPH_VERSION: u32 = 5;
 /// name, and file path resolve at query time from `file_import_details` /
 /// `importers_by_target_path`. Older caches stuffed last-segment aliases into
 /// `importers_by_raw` and collided on short names (`json`, `os`, `auth`).
-pub(crate) const QUERY_CACHE_VERSION: u32 = 10;
+///
+/// v11 indexes importers of Sounio files (`.sio`), which v10 caches lack.
+pub(crate) const QUERY_CACHE_VERSION: u32 = 11;
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const PROV_SPECIALIZATION_OF: &str = "http://www.w3.org/ns/prov#specializationOf";
 
@@ -181,6 +185,8 @@ struct Definition {
     name: String,
     qual_name: String,
     kind: SymbolKind,
+    /// Declared `pub`. Only recorded for Sounio, whose call scoping needs it.
+    public: bool,
     start_line: usize,
     end_line: usize,
 }
@@ -200,6 +206,9 @@ struct CallEdge {
     owner_iri: String,
     callee_name: String,
     callee_expr: String,
+    /// What the calling function knows about the variable the callee starts
+    /// from. Only recorded for Sounio.
+    receiver: crate::sounio::Receiver,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -713,7 +722,9 @@ fn build_graph_with_cache(
                     line: Some(definition.start_line),
                 },
             );
-            if is_callable_kind(definition.kind) {
+            // Sounio calls are scoped by `sounio_calls` below, and a function
+            // no other language can reach must not make a name ambiguous there.
+            if is_callable_kind(definition.kind) && file.language != SourceLanguage::Sounio {
                 by_name
                     .entry(definition.name.clone())
                     .or_default()
@@ -721,6 +732,32 @@ fn build_graph_with_cache(
             }
         }
     }
+
+    let sounio_callables: Vec<(&ParsedFileGraph, Vec<crate::sounio::Callable<'_>>)> = parsed_files
+        .iter()
+        .filter(|file| file.language == SourceLanguage::Sounio)
+        .map(|file| {
+            let callables = file
+                .definitions
+                .iter()
+                .map(|definition| crate::sounio::Callable {
+                    iri: &definition.stable_iri,
+                    name: &definition.name,
+                    qual_name: &definition.qual_name,
+                    kind: definition.kind,
+                    public: definition.public,
+                })
+                .collect();
+            (file, callables)
+        })
+        .collect();
+    let sounio_calls = crate::sounio::CallScopes::new(
+        &resolver.indexed_paths,
+        sounio_callables.iter().map(|(file, callables)| {
+            let imports = file.imports.iter().map(|import| import.raw.as_str());
+            (file.path.as_str(), callables.as_slice(), imports.collect())
+        }),
+    );
 
     // Resolved once per build call; every emitted term reuses this string.
     let code_ns = crate::config::code_rdf_namespace(root);
@@ -1087,19 +1124,32 @@ fn build_graph_with_cache(
                 &call.callee_expr,
                 graph_iri,
             );
-            if let Some(targets) = by_name.get(&call.callee_name)
-                && targets.len() == 1
-            {
+            let target = if file.language == SourceLanguage::Sounio {
+                let owner = owner_occurrence_to_symbol
+                    .get(&call.owner_iri)
+                    .and_then(|iri| symbols.get(iri));
+                sounio_calls.resolve(
+                    &file.path,
+                    owner.map(|symbol| symbol.qual_name.as_str()),
+                    &call.callee_expr,
+                    &call.receiver,
+                )
+            } else {
+                match by_name.get(&call.callee_name).map(Vec::as_slice) {
+                    Some([target]) => Some(target.as_str()),
+                    _ => None,
+                }
+            };
+            if let Some(target_iri) = target {
                 resolved_call_edge_count += 1;
                 write_iri_quad(
                     &mut quads,
                     &call.owner_iri,
                     &format!("{code_ns}calls"),
-                    &targets[0],
+                    target_iri,
                     graph_iri,
                 );
 
-                let target_iri = &targets[0];
                 if let Some(target_symbol) = symbols.get(target_iri) {
                     if let Some(owner_symbol_iri) = owner_occurrence_to_symbol.get(&call.owner_iri)
                     {
@@ -1349,27 +1399,27 @@ fn parse_file_graph(
         .with_context(|| format!("tree-sitter returned no parse tree for {}", path))?;
 
     let file_iri = mint_file_iri(repo_slug, path);
-    let mut definitions = Vec::new();
-    let mut imports = Vec::new();
-    let mut calls = Vec::new();
-    let mut scopes = Vec::new();
-    let mut owners = Vec::new();
-    let root_owner = file_iri.clone();
-
-    walk_file_graph(
-        tree.root_node(),
-        parser_source.as_ref(),
+    let mut walker = FileGraphWalker {
+        source: parser_source.as_ref(),
         language,
         path,
         repo_slug,
         revision,
-        &root_owner,
-        &mut scopes,
-        &mut owners,
-        &mut definitions,
-        &mut imports,
-        &mut calls,
-    );
+        root_owner: &file_iri,
+        scopes: Vec::new(),
+        owners: Vec::new(),
+        locals: crate::sounio::Locals::default(),
+        definitions: Vec::new(),
+        imports: Vec::new(),
+        calls: Vec::new(),
+    };
+    walker.walk(tree.root_node());
+    let FileGraphWalker {
+        definitions,
+        imports,
+        calls,
+        ..
+    } = walker;
 
     Ok(ParsedFileGraph {
         path: path.to_string(),
@@ -1411,6 +1461,7 @@ fn parse_sql_file_graph(
                 name: name.clone(),
                 qual_name: name,
                 kind: SymbolKind::Module,
+                public: false,
                 start_line: line,
                 end_line: line,
             })
@@ -1455,6 +1506,7 @@ fn parse_kotlin_file_graph(
                 name: name.clone(),
                 qual_name: name,
                 kind,
+                public: false,
                 start_line: line,
                 end_line: line,
             })
@@ -1493,6 +1545,7 @@ fn parse_rdf_file_graph(
             name: symbol.name,
             qual_name,
             kind: symbol.kind,
+            public: false,
             start_line: symbol.line,
             end_line: symbol.line,
         });
@@ -1519,74 +1572,174 @@ fn parse_rdf_file_graph(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_file_graph(
-    node: Node<'_>,
-    source: &str,
+struct FileGraphWalker<'a> {
+    source: &'a str,
     language: SourceLanguage,
-    path: &str,
-    repo_slug: &str,
-    revision: &str,
-    root_owner: &str,
-    scopes: &mut Vec<String>,
-    owners: &mut Vec<String>,
-    definitions: &mut Vec<Definition>,
-    imports: &mut Vec<ImportEdge>,
-    calls: &mut Vec<CallEdge>,
-) {
-    if let Some((import_raw, syntax_kind, module_specifiers, imported_names, line)) =
-        import_text(language, node, source)
-    {
-        imports.push(ImportEdge {
-            owner_iri: root_owner.to_string(),
-            raw: import_raw,
-            syntax_kind,
-            module_specifiers,
-            imported_names,
-            line,
-        });
+    path: &'a str,
+    repo_slug: &'a str,
+    revision: &'a str,
+    root_owner: &'a str,
+    /// Names of the open declarations, outermost first.
+    scopes: Vec<Scope>,
+    /// Occurrences of the open declarations, innermost last.
+    owners: Vec<String>,
+    /// Variables in scope, for languages where they can hide a function.
+    locals: crate::sounio::Locals<'a>,
+    definitions: Vec<Definition>,
+    imports: Vec<ImportEdge>,
+    calls: Vec<CallEdge>,
+}
+
+struct Scope {
+    name: String,
+    /// The scope is a type, so the functions directly inside are its methods.
+    holds_methods: bool,
+}
+
+/// What entering a node added, to be undone on the way out.
+struct OpenNode {
+    scope: bool,
+    owner: bool,
+    locals: Option<usize>,
+}
+
+impl<'a> FileGraphWalker<'a> {
+    /// Visits every node in source order. The walk keeps its own stack: a
+    /// deeply nested tree, which error recovery can build from flat source,
+    /// must not be able to overflow the thread's and abort the export.
+    fn walk(&mut self, root: Node<'_>) {
+        let mut cursor = root.walk();
+        let mut open = Vec::new();
+        loop {
+            open.push(self.enter(cursor.node()));
+            if cursor.goto_first_child() {
+                continue;
+            }
+            loop {
+                if let Some(state) = open.pop() {
+                    self.leave(cursor.node(), state);
+                }
+                if cursor.goto_next_sibling() {
+                    break;
+                }
+                if !cursor.goto_parent() {
+                    return;
+                }
+            }
+        }
     }
 
-    if let Some((import_raw, syntax_kind, module_specifiers, line)) =
-        string_literal_import(language, node, source)
-    {
-        imports.push(ImportEdge {
-            owner_iri: root_owner.to_string(),
-            raw: import_raw,
-            syntax_kind,
-            module_specifiers,
-            imported_names: Vec::new(),
-            line,
-        });
-    }
+    fn enter(&mut self, node: Node<'_>) -> OpenNode {
+        let (language, source) = (self.language, self.source);
+        if let Some((import_raw, syntax_kind, module_specifiers, imported_names, line)) =
+            import_text(language, node, source)
+        {
+            self.imports.push(ImportEdge {
+                owner_iri: self.root_owner.to_string(),
+                raw: import_raw,
+                syntax_kind,
+                module_specifiers,
+                imported_names,
+                line,
+            });
+        }
 
-    if let Some(call) = call_from_node(language, node, source) {
-        let owner_iri = owners
-            .last()
-            .cloned()
-            .unwrap_or_else(|| root_owner.to_string());
-        calls.push(CallEdge {
-            owner_iri,
-            callee_name: call.0,
-            callee_expr: call.1,
-        });
-    }
+        if let Some((import_raw, syntax_kind, module_specifiers, line)) =
+            string_literal_import(language, node, source)
+        {
+            self.imports.push(ImportEdge {
+                owner_iri: self.root_owner.to_string(),
+                raw: import_raw,
+                syntax_kind,
+                module_specifiers,
+                imported_names: Vec::new(),
+                line,
+            });
+        }
 
-    if let Some((kind, name)) = definition_from_node(language, node, source) {
-        let qual_name = if scopes.is_empty() {
-            name.clone()
-        } else {
-            format!("{}::{}", scopes.join("::"), name)
+        if let Some((callee_name, callee_expr)) = call_from_node(language, node, source) {
+            self.calls.push(CallEdge {
+                owner_iri: self
+                    .owners
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| self.root_owner.to_string()),
+                receiver: match language {
+                    SourceLanguage::Sounio => self.locals.receiver(&callee_expr),
+                    _ => crate::sounio::Receiver::None,
+                },
+                callee_name,
+                callee_expr,
+            });
+        }
+
+        let is_sounio = language == SourceLanguage::Sounio;
+        let mut state = OpenNode {
+            scope: false,
+            owner: false,
+            locals: (is_sounio && crate::sounio::opens_block(node.kind()))
+                .then(|| self.locals.mark()),
         };
-        let stable_iri = mint_symbol_iri(repo_slug, path, language, kind, &qual_name);
+        let method_scope = is_sounio
+            .then(|| crate::sounio::method_scope(node, source))
+            .flatten();
+        if let Some((kind, name)) = definition_from_node(language, node, source) {
+            self.push_definition(node, kind, &name);
+            self.scopes.push(Scope {
+                name,
+                holds_methods: method_scope.is_some(),
+            });
+            (state.scope, state.owner) = (true, true);
+        } else if let Some(name) = method_scope {
+            // An `impl` block names a type without declaring it.
+            self.scopes.push(Scope {
+                name,
+                holds_methods: true,
+            });
+            state.scope = true;
+        }
+        if is_sounio {
+            self.locals.enter(node, source);
+        }
+        state
+    }
+
+    fn leave(&mut self, node: Node<'_>, state: OpenNode) {
+        if state.owner {
+            self.owners.pop();
+        }
+        if state.scope {
+            self.scopes.pop();
+        }
+        if let Some(count) = state.locals {
+            self.locals.truncate(count);
+        }
+        if self.language == SourceLanguage::Sounio {
+            self.locals.leave(node, self.source);
+        }
+    }
+
+    fn push_definition(&mut self, node: Node<'_>, kind: SymbolKind, name: &str) {
+        let is_method = self.scopes.last().is_some_and(|scope| scope.holds_methods);
+        let kind = match kind {
+            SymbolKind::Function if is_method => SymbolKind::Method,
+            kind => kind,
+        };
+        let mut qual_name = String::new();
+        for scope in &self.scopes {
+            qual_name.push_str(&scope.name);
+            qual_name.push_str("::");
+        }
+        qual_name.push_str(name);
+
+        let stable_iri =
+            mint_symbol_iri(self.repo_slug, self.path, self.language, kind, &qual_name);
         let start_line = node.start_position().row + 1;
-        let mut occurrence_iri = mint_occurrence_iri(
-            &stable_iri,
-            revision,
-            start_line,
-            node.end_position().row + 1,
-        );
-        if definitions
+        let end_line = node.end_position().row + 1;
+        let mut occurrence_iri =
+            mint_occurrence_iri(&stable_iri, self.revision, start_line, end_line);
+        if self
+            .definitions
             .iter()
             .rev()
             .take_while(|definition| definition.start_line == start_line)
@@ -1594,62 +1747,17 @@ fn walk_file_graph(
         {
             occurrence_iri.push_str(&format!(":byte:{}", node.start_byte()));
         }
-
-        definitions.push(Definition {
-            stable_iri: stable_iri.clone(),
+        self.owners.push(occurrence_iri.clone());
+        self.definitions.push(Definition {
+            stable_iri,
             occurrence_iri,
-            name: name.clone(),
+            name: name.to_string(),
             qual_name,
             kind,
-            start_line: node.start_position().row + 1,
-            end_line: node.end_position().row + 1,
+            public: self.language == SourceLanguage::Sounio && crate::sounio::is_public(node),
+            start_line,
+            end_line,
         });
-
-        scopes.push(name);
-        owners.push(
-            definitions
-                .last()
-                .map(|definition| definition.occurrence_iri.clone())
-                .unwrap_or_else(|| root_owner.to_string()),
-        );
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            walk_file_graph(
-                child,
-                source,
-                language,
-                path,
-                repo_slug,
-                revision,
-                root_owner,
-                scopes,
-                owners,
-                definitions,
-                imports,
-                calls,
-            );
-        }
-        owners.pop();
-        scopes.pop();
-        return;
-    }
-
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        walk_file_graph(
-            child,
-            source,
-            language,
-            path,
-            repo_slug,
-            revision,
-            root_owner,
-            scopes,
-            owners,
-            definitions,
-            imports,
-            calls,
-        );
     }
 }
 
@@ -1712,6 +1820,7 @@ fn import_text(language: SourceLanguage, node: Node<'_>, source: &str) -> Option
         SourceLanguage::Java => kind == "import_declaration",
         SourceLanguage::Kotlin => kind == "import_header",
         SourceLanguage::Swift => kind == "import_declaration",
+        SourceLanguage::Sounio => kind == "use_declaration",
         _ => false,
     };
     if !is_import {
@@ -1938,6 +2047,10 @@ fn import_module_specifiers(language: SourceLanguage, raw: &str) -> Vec<String> 
                     .to_string(),
             ]
         }
+        SourceLanguage::Sounio => crate::sounio::Import::parse(raw)
+            .map(|import| import.specifier)
+            .into_iter()
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -2122,6 +2235,9 @@ fn import_imported_names(language: SourceLanguage, raw: &str) -> Vec<String> {
                 .filter_map(|module| module.rsplit('.').next().map(ToOwned::to_owned))
                 .collect()
         }
+        SourceLanguage::Sounio => crate::sounio::Import::parse(raw)
+            .map(|import| import.imported_names())
+            .unwrap_or_default(),
         _ => Vec::new(),
     }
 }
@@ -2593,6 +2709,12 @@ fn resolve_import_specifier(
             resolve_c_include_specifier(context, owner_path, specifier)
         }
         SourceLanguage::Go => resolve_go_import_specifier(context, specifier),
+        SourceLanguage::Sounio => {
+            crate::sounio::resolve_import(&context.indexed_paths, owner_path, specifier)
+                .map(|target| target.path)
+                .into_iter()
+                .collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -3083,6 +3205,7 @@ fn call_from_node(
         SourceLanguage::Bash => "command",
         SourceLanguage::Java => "method_invocation",
         SourceLanguage::Kotlin | SourceLanguage::Swift => "call_expression",
+        SourceLanguage::Sounio => "call_expression",
         _ => return None,
     };
     if node.kind() != call_kind {
@@ -3100,53 +3223,65 @@ fn call_from_node(
     Some((callee_name, callee_expr))
 }
 
+/// The name a callee expression ends in. The first node that yields a name
+/// decides: the walk keeps its own stack, so a callee nested as deep as error
+/// recovery can make it does not overflow the thread's.
 fn reference_name(node: Node<'_>, source: &str) -> Option<String> {
-    match node.kind() {
-        // Generic arguments are types, not the invoked method's name.
-        "generic_name" => {
-            let mut cursor = node.walk();
-            node.named_children(&mut cursor)
-                .find(|child| child.kind() == "identifier")
-                .and_then(|child| reference_name(child, source))
-        }
-        "identifier"
-        | "type_identifier"
-        | "field_identifier"
-        | "property_identifier"
-        | "shorthand_property_identifier_pattern" => {
-            let value = node.utf8_text(source.as_bytes()).ok()?.trim().to_string();
-            if value.is_empty() { None } else { Some(value) }
-        }
-        _ => {
-            for field in ["name", "property", "attribute", "field"] {
-                if let Some(child) = node.child_by_field_name(field)
-                    && let Some(value) = reference_name(child, source)
-                {
-                    return Some(value);
+    enum Step<'tree> {
+        Visit(Node<'tree>),
+        /// Every child came up empty; take the last word of the node's text.
+        LastWord(Node<'tree>),
+    }
+    let text = |node: Node<'_>| node.utf8_text(source.as_bytes()).ok().map(str::trim);
+    let mut pending = vec![Step::Visit(node)];
+    while let Some(step) = pending.pop() {
+        let node = match step {
+            Step::Visit(node) => node,
+            Step::LastWord(node) => {
+                let last_word = text(node).and_then(|raw| {
+                    raw.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                        .rfind(|part| !part.is_empty())
+                });
+                match last_word {
+                    Some(word) => return Some(word.to_owned()),
+                    None => continue,
                 }
             }
-            let mut cursor = node.walk();
-            let named_children: Vec<Node<'_>> = node
-                .children(&mut cursor)
-                .filter(|child| child.is_named())
-                .collect();
-            for child in named_children.into_iter().rev() {
-                if let Some(value) = reference_name(child, source) {
-                    return Some(value);
+        };
+        match node.kind() {
+            // Generic arguments are types, not the invoked method's name.
+            "generic_name" => {
+                let mut cursor = node.walk();
+                let name = node
+                    .named_children(&mut cursor)
+                    .find(|child| child.kind() == "identifier");
+                pending.extend(name.map(Step::Visit));
+            }
+            "generic_function" => {
+                pending.extend(node.child_by_field_name("function").map(Step::Visit));
+            }
+            "identifier"
+            | "type_identifier"
+            | "field_identifier"
+            | "property_identifier"
+            | "shorthand_property_identifier_pattern" => {
+                if let Some(value) = text(node).filter(|value| !value.is_empty()) {
+                    return Some(value.to_owned());
                 }
             }
-            let raw = node.utf8_text(source.as_bytes()).ok()?.trim().to_string();
-            let fallback = raw
-                .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-                .rfind(|part| !part.is_empty())
-                .map(ToOwned::to_owned)?;
-            if fallback.is_empty() {
-                None
-            } else {
-                Some(fallback)
+            // Tried in this order: the naming fields, then the named children
+            // from the last to the first. The stack is filled in reverse.
+            _ => {
+                pending.push(Step::LastWord(node));
+                let mut cursor = node.walk();
+                pending.extend(node.named_children(&mut cursor).map(Step::Visit));
+                for field in ["field", "attribute", "property", "name"] {
+                    pending.extend(node.child_by_field_name(field).map(Step::Visit));
+                }
             }
         }
     }
+    None
 }
 
 fn supports_code_graph(language: SourceLanguage) -> bool {
@@ -3170,6 +3305,7 @@ fn supports_code_graph(language: SourceLanguage) -> bool {
             | SourceLanguage::Swift
             | SourceLanguage::Sql
             | SourceLanguage::Rdf
+            | SourceLanguage::Sounio
     )
 }
 
@@ -3190,6 +3326,7 @@ fn ts_language(language: SourceLanguage) -> Option<Language> {
         SourceLanguage::Html => Some(tree_sitter_html::LANGUAGE.into()),
         SourceLanguage::Css => Some(tree_sitter_css::LANGUAGE.into()),
         SourceLanguage::Swift => Some(tree_sitter_swift::LANGUAGE.into()),
+        SourceLanguage::Sounio => Some(tree_sitter_sounio::LANGUAGE.into()),
         _ => None,
     }
 }
@@ -3284,6 +3421,7 @@ fn symbol_kind(language: SourceLanguage, node_kind: &str) -> Option<SymbolKind> 
             "enum_declaration" => Some(SymbolKind::Enum),
             _ => None,
         },
+        SourceLanguage::Sounio => crate::sounio::symbol_kind(node_kind),
         _ => None,
     }
 }
@@ -3743,6 +3881,264 @@ mod tests {
                 .collect::<Vec<_>>(),
             [Some(1), Some(3), Some(7), Some(9)]
         );
+    }
+
+    fn graph_of(files: &[(&str, SourceLanguage, &str)]) -> CodeGraphQueryCache {
+        let root = tempfile::tempdir().unwrap();
+        for (path, _, source) in files {
+            let path = root.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, source).unwrap();
+        }
+        let index = RepoIndex {
+            version: crate::indexer::index_version(),
+            root: root.path().display().to_string(),
+            indexed_at: "2026-09-30T00:00:00Z".to_owned(),
+            files: files
+                .iter()
+                .map(|(path, language, source)| crate::model::FileRecord {
+                    path: path.to_string(),
+                    language: *language,
+                    bytes: source.len(),
+                    modified_unix_ms: 0,
+                    symbols: Vec::new(),
+                    env_vars: Vec::new(),
+                    redis_keys: Vec::new(),
+                    subprocess_calls: Vec::new(),
+                    http_calls: Vec::new(),
+                    unresolved_edges: Vec::new(),
+                })
+                .collect(),
+            deploy_targets: Vec::new(),
+            profiles: Vec::new(),
+            secret_sets: Vec::new(),
+            env_files: Vec::new(),
+            cross_language: Default::default(),
+            k8s_configmaps: Vec::new(),
+        };
+        build_graph(&index, root.path(), "repo", "rev", "urn:graph")
+            .unwrap()
+            .query_cache
+    }
+
+    /// Resolved calls as `(caller, callee, callee's file)`, sorted.
+    fn resolved_calls(cache: &CodeGraphQueryCache) -> Vec<(&str, &str, &str)> {
+        let mut calls: Vec<_> = cache
+            .callees_by_symbol
+            .iter()
+            .flat_map(|(caller, callees)| {
+                let caller = cache.symbols[caller].qual_name.as_str();
+                callees
+                    .iter()
+                    .map(move |callee| &cache.symbols[&callee.iri])
+                    .map(move |callee| (caller, callee.qual_name.as_str(), callee.path.as_str()))
+            })
+            .collect();
+        calls.sort_unstable();
+        calls
+    }
+
+    #[test]
+    fn sounio_calls_follow_imports_and_scopes() {
+        use SourceLanguage::{Python, Sounio};
+        let cache = graph_of(&[
+            (
+                "stdlib/math/pure.sio",
+                Sounio,
+                "pub fn sqrt(x: f64) -> f64 { iterate(x) }\nfn iterate(x: f64) -> f64 { x }\n",
+            ),
+            (
+                "stdlib/shapes.sio",
+                Sounio,
+                "\
+pub struct Circle { r: f64 }
+impl Circle {
+    pub fn area(self: &Circle) -> f64 { self.square() * 3.0 }
+    fn square(self: &Circle) -> f64 { self.r * self.r }
+}
+pub fn sqrt(x: f64) -> f64 { 0.0 }
+",
+            ),
+            (
+                "app/main.sio",
+                Sounio,
+                "\
+use math::pure::{sqrt}
+use shapes::*
+fn iterate(f: fn(f64) -> f64) -> f64 { f(1.0) }
+fn f(x: f64) -> f64 { x }
+fn mean(xs: f64) -> f64 { xs }
+fn main() -> i64 with IO {
+    let mean = mean(sqrt(2.0))
+    let c = Circle { r: mean }
+    print_f64(c.area())
+    iterate(|sqrt: f64| sqrt)
+    0
+}
+",
+            ),
+            // The same names in another language change nothing.
+            (
+                "tools/a.py",
+                Python,
+                "def sqrt(x):\n    return iterate(x)\n",
+            ),
+        ]);
+        assert_eq!(
+            resolved_calls(&cache),
+            [
+                ("Circle::area", "Circle::square", "stdlib/shapes.sio"),
+                ("main", "Circle::area", "stdlib/shapes.sio"),
+                ("main", "iterate", "app/main.sio"),
+                ("main", "mean", "app/main.sio"),
+                ("main", "sqrt", "stdlib/math/pure.sio"),
+                ("sqrt", "iterate", "stdlib/math/pure.sio"),
+            ]
+        );
+
+        let main = &cache.file_lookup_path["app/main.sio"][0];
+        let mut imported: Vec<_> = cache.file_import_details[main]
+            .iter()
+            .map(|import| (import.line, import.candidate_paths.join(" ")))
+            .collect();
+        imported.sort();
+        assert_eq!(
+            imported,
+            [
+                (Some(1), "stdlib/math/pure.sio".to_string()),
+                (Some(2), "stdlib/shapes.sio".to_string()),
+            ]
+        );
+    }
+
+    /// Both files are accepted by `souc check` as written.
+    #[test]
+    fn sounio_method_calls_resolve_through_the_receiver_type() {
+        use SourceLanguage::Sounio;
+        let cache = graph_of(&[
+            (
+                "stdlib/shapes.sio",
+                Sounio,
+                "\
+pub struct Circle { pub r: f64 }
+impl Circle {
+    pub fn new(r: f64) -> Circle { Circle { r: r } }
+    pub fn area(self: &Circle) -> f64 { self.r * self.r * 3.0 }
+    pub fn rim(self: &Circle) -> f64 { self.r * 6.0 }
+}
+pub struct Square { pub side: f64 }
+impl Square {
+    pub fn area(self: &Square) -> f64 { self.side * self.side }
+    pub fn count(self: &Square) -> i64 { 4 }
+}
+extern \"C\" { fn malloc(make: i64) -> i64 }
+pub fn make() -> Circle { Circle { r: 1.0 } }
+pub fn remade() -> Circle { make() }
+pub export fn exported(x: f64) -> f64 { x }
+",
+            ),
+            (
+                "app/main.sio",
+                Sounio,
+                "\
+use shapes::*
+fn helper(x: f64) -> f64 { x }
+fn step(n: i64) -> i64 { n }
+fn typed(c: &Circle, s: Square) -> f64 {
+    c.area() + s.area()
+}
+fn built() -> f64 {
+    let c = Circle::new(2.0)
+    let made = make()
+    let s: Square = Square { side: 1.0 }
+    c.area() + made.rim() + s.area()
+}
+fn chosen(o: Option<f64>, c: Square) -> f64 {
+    if let Some(helper) = o { helper } else { helper(c.area()) }
+}
+fn looped(s: Square) -> i64 {
+    var total = 0
+    for step in 0..step(s.count()) {
+        total = total + step
+    }
+    total
+}
+fn main() -> i64 with IO {
+    print_f64(exported(helper(1.0)))
+    print_int(malloc(8) - malloc(8))
+    print_f64(typed(&remade(), Square { side: 2.0 }) + built() + chosen(None, Square { side: 2.0 }))
+    looped(Square { side: 1.0 })
+}
+",
+            ),
+        ]);
+        let (app, lib) = ("app/main.sio", "stdlib/shapes.sio");
+        assert_eq!(
+            resolved_calls(&cache),
+            [
+                // `made` holds the result of a call: its type is not written.
+                ("built", "Circle::area", lib),
+                ("built", "Circle::new", lib),
+                ("built", "Square::area", lib),
+                ("built", "make", lib),
+                // In the `else` branch `helper` is the function again and `c`
+                // is the parameter.
+                ("chosen", "Square::area", lib),
+                ("chosen", "helper", app),
+                // The loop variable `step` starts after the range.
+                ("looped", "Square::count", lib),
+                ("looped", "step", app),
+                ("main", "built", app),
+                ("main", "chosen", app),
+                ("main", "exported", lib),
+                ("main", "helper", app),
+                ("main", "looped", app),
+                ("main", "malloc", lib),
+                ("main", "remade", lib),
+                ("main", "typed", app),
+                // The parameter `make` of `malloc` ends with its signature.
+                ("remade", "make", lib),
+                ("typed", "Circle::area", lib),
+                ("typed", "Square::area", lib),
+            ]
+        );
+    }
+
+    #[test]
+    fn rust_turbofish_calls_name_the_function() {
+        let source = "fn size<T>() {}\nfn caller() { size::<Vec<u8>>(); a.parse::<i64>(); }\n";
+        let parsed = parse_file_graph("a.rs", SourceLanguage::Rust, source, "repo", "rev1")
+            .expect("rust graph should parse");
+        let names: Vec<_> = parsed
+            .calls
+            .iter()
+            .map(|c| c.callee_name.as_str())
+            .collect();
+        assert_eq!(names, ["size", "parse"]);
+    }
+
+    #[test]
+    fn deeply_nested_sources_do_not_overflow_the_stack() {
+        let depth = 100_000;
+        let source = format!(
+            "fn deep() -> i64 {{ {}leaf(){} }}\nfn leaf() -> i64 {{ 0 }}\n",
+            "(".repeat(depth),
+            ")".repeat(depth)
+        );
+        // The same depth around the callee: `((leaf))()`.
+        let callee = format!(
+            "fn deep() -> i64 {{ {}leaf{}() }}\nfn leaf() -> i64 {{ 0 }}\n",
+            "(".repeat(depth),
+            ")".repeat(depth)
+        );
+        for language in [SourceLanguage::Rust, SourceLanguage::Sounio] {
+            for source in [&source, &callee] {
+                let parsed = parse_file_graph("deep", language, source, "repo", "rev1").unwrap();
+                assert_eq!(parsed.definitions.len(), 2);
+                assert_eq!(parsed.calls.len(), 1);
+                assert_eq!(parsed.calls[0].callee_name, "leaf");
+            }
+        }
     }
 
     #[test]

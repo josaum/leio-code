@@ -48,6 +48,7 @@ fn supported_source_extensions_survive_discovery_and_persistence() {
         ("mjs", JavaScript, "export function example() {}\n"),
         ("swift", Swift, "func example() {}\n"),
         ("sql", Sql, "CREATE TABLE example (id INTEGER);\n"),
+        ("sio", Sounio, "fn example() -> i64 { 0 }\n"),
     ];
     let repo = tempfile::tempdir().expect("temporary repository");
     fs::create_dir(repo.path().join("src")).expect("source directory");

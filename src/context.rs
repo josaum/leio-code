@@ -2332,6 +2332,15 @@ fn tests_to_run(files: &[ScoredFile], task_tokens: &[String]) -> Vec<Value> {
 
     for file in files {
         let path = file.path.as_str();
+        if path.ends_with(".sio") {
+            // Most Sounio files are libraries, so checking a file is its test.
+            // The directory rules below would answer with Cargo or Python.
+            commands.insert((
+                format!("souc check {path}"),
+                "Sounio source is in the ranked context".to_string(),
+            ));
+            continue;
+        }
         if path.ends_with(".rs") || path.starts_with("src/") {
             commands.insert((
                 "cargo test".to_string(),

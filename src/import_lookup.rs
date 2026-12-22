@@ -10,10 +10,10 @@ use std::collections::BTreeSet;
 
 use crate::code_graph::looks_like_python_module_spec;
 
-const SOURCE_SUFFIXES: [&str; 32] = [
+const SOURCE_SUFFIXES: [&str; 33] = [
     ".py", ".rs", ".ts", ".tsx", ".js", ".cs", ".csx", ".razor", ".cshtml", ".go", ".c", ".h",
     ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx", ".sh", ".bash", ".java", ".kt", ".kts", ".html",
-    ".htm", ".css", ".swift", ".ttl", ".owl", ".jsonld", ".rdf", ".n3",
+    ".htm", ".css", ".swift", ".ttl", ".owl", ".jsonld", ".rdf", ".n3", ".sio",
 ];
 
 /// Identity-preserving aliases for one `importers-of` needle.
