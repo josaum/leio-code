@@ -42,7 +42,7 @@ use crate::code_graph::{
 use crate::doctors::utils::query_id;
 use crate::import_lookup::{
     collapse_import_match_kinds, import_detail_hit_kind, import_query_aliases,
-    needle_looks_like_path,
+    needle_is_dotted_module, needle_looks_like_path,
 };
 use crate::model::{EvidenceItem, QueryEnvelope, RepoIndex};
 
@@ -674,7 +674,14 @@ pub fn query_dead_code(index: &RepoIndex, root: &Path, threshold: usize) -> Resu
     });
 
     for symbol in symbols {
-        if !is_callable_kind(&symbol.kind) {
+        let language = cache
+            .file_lookup_path
+            .get(&symbol.path)
+            .and_then(|iris| iris.first())
+            .and_then(|iri| cache.files.get(iri))
+            .map(|file| file.language.clone())
+            .unwrap_or_default();
+        if !can_be_called(&symbol.kind, &language) {
             // Only function/method/class/interface participate in the call graph;
             // other kinds (constants, modules, type aliases) cannot meaningfully
             // be classified as "dead callers" with the current edges.
@@ -684,7 +691,7 @@ pub fn query_dead_code(index: &RepoIndex, root: &Path, threshold: usize) -> Resu
             skipped += 1;
             continue;
         }
-        if matches_entrypoint_pattern(symbol, &cache) {
+        if matches_entrypoint_pattern(symbol) {
             skipped += 1;
             continue;
         }
@@ -702,14 +709,6 @@ pub fn query_dead_code(index: &RepoIndex, root: &Path, threshold: usize) -> Resu
         if importer_count > 0 {
             continue;
         }
-
-        let language = cache
-            .file_lookup_path
-            .get(&symbol.path)
-            .and_then(|iris| iris.first())
-            .and_then(|iri| cache.files.get(iri))
-            .map(|file| file.language.clone())
-            .unwrap_or_default();
 
         let reason = if caller_count == 0 {
             format!(
@@ -860,7 +859,13 @@ const ENTRYPOINT_NAME_PATTERNS: &[&str] = &[
     "main_async",
 ];
 
-fn matches_entrypoint_pattern(symbol: &CachedGraphSymbol, _cache: &CodeGraphQueryCache) -> bool {
+/// Whether a call edge can reach a symbol of this kind. A Sounio effect or
+/// ontology class is declared once and then named, never called.
+fn can_be_called(kind: &str, language: &str) -> bool {
+    is_callable_kind(kind) && !(language == "sounio" && matches!(kind, "class" | "interface"))
+}
+
+fn matches_entrypoint_pattern(symbol: &CachedGraphSymbol) -> bool {
     if ENTRYPOINT_NAME_PATTERNS
         .iter()
         .any(|candidate| symbol.name == *candidate)
@@ -872,15 +877,27 @@ fn matches_entrypoint_pattern(symbol: &CachedGraphSymbol, _cache: &CodeGraphQuer
     // matches these patterns is treated as framework-managed regardless of
     // the symbol name.
     let path = symbol.path.as_str();
+    // Tests, benchmarks and examples are run by a tool wherever they sit, the
+    // top of the repository included. The framework directories keep their
+    // meaning only inside a package: a top-level `app/` is ordinary source.
+    let rooted = format!("/{path}");
+    let run_by_a_tool = [
+        "/tests/",
+        "/test/",
+        "/__tests__/",
+        "/benches/",
+        "/examples/",
+    ];
+    if run_by_a_tool
+        .iter()
+        .any(|directory| rooted.contains(directory))
+    {
+        return true;
+    }
     if path.contains("/pages/")
         || path.contains("/app/")
         || path.contains("/api/")
         || path.contains("/routes/")
-        || path.contains("/tests/")
-        || path.contains("/test/")
-        || path.contains("/__tests__/")
-        || path.contains("/benches/")
-        || path.contains("/examples/")
         || path.ends_with("/middleware.ts")
         || path.ends_with("/middleware.tsx")
         || path.ends_with("/instrumentation.ts")
@@ -1718,7 +1735,14 @@ fn fetch_importers_from_cache(
     cache: &CodeGraphQueryCache,
     needle: &str,
 ) -> (Vec<GraphImporter>, &'static str) {
-    let needles = import_query_aliases(needle);
+    let indexed = |path: &str| cache.file_lookup_path.contains_key(path);
+    let named = |name: &str| {
+        let mut paths = cache.file_lookup_path.keys();
+        paths.any(|path| path.rsplit('/').next() == Some(name))
+    };
+    let dotted_module = needle_is_dotted_module(needle, indexed, named);
+    let is_path = needle_looks_like_path(needle, dotted_module);
+    let needles = import_query_aliases(needle, dotted_module);
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     let mut kinds = BTreeSet::new();
@@ -1733,7 +1757,7 @@ fn fetch_importers_from_cache(
         if out.len() > before {
             kinds.insert("raw-import");
         }
-        if needle_looks_like_path(needle) {
+        if is_path {
             let before = out.len();
             append_cached_importers(
                 &mut out,
@@ -1755,7 +1779,7 @@ fn fetch_importers_from_cache(
             continue;
         };
         for detail in details {
-            let candidate_paths = if needle_looks_like_path(needle) {
+            let candidate_paths = if is_path {
                 detail.candidate_paths.as_slice()
             } else {
                 &[]
@@ -1919,6 +1943,38 @@ fn term_value(term: Option<&Term>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_point_directories_match_at_the_top_of_the_repository() {
+        let symbol = |path: &str| CachedGraphSymbol {
+            iri: String::new(),
+            name: "run_all".to_string(),
+            qual_name: "run_all".to_string(),
+            kind: "function".to_string(),
+            path: path.to_string(),
+            line: Some(1),
+        };
+        for path in ["tests/a.sio", "crates/x/tests/a.rs", "examples/a.py"] {
+            assert!(matches_entrypoint_pattern(&symbol(path)), "{path}");
+        }
+        for path in ["src/a.rs", "latests/a.rs", "app/a.py", "api/a.go"] {
+            assert!(!matches_entrypoint_pattern(&symbol(path)), "{path}");
+        }
+        assert!(matches_entrypoint_pattern(&symbol("web/app/page.tsx")));
+    }
+
+    #[test]
+    fn sounio_effects_and_ontology_classes_are_not_dead_code_candidates() {
+        for kind in ["function", "method"] {
+            assert!(can_be_called(kind, "sounio"), "{kind}");
+        }
+        // An effect is named in `with` clauses and an ontology class in types.
+        for kind in ["class", "interface"] {
+            assert!(!can_be_called(kind, "sounio"), "{kind}");
+            assert!(can_be_called(kind, "typescript"), "{kind}");
+        }
+        assert!(!can_be_called("constant", "rust"));
+    }
     use crate::model::{FileRecord, RepoIndex, SourceLanguage};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -2415,6 +2471,69 @@ mod tests {
             "last-segment `seed_cobranca` must not collide with the module path: {}",
             stem.summary
         );
+    }
+
+    /// `app.sio` names a Sounio file at the repository root or the Python
+    /// module `sio` of the package `app`. Read as a file in a repository
+    /// that has only the module, it matched every importer of `app`.
+    #[test]
+    fn importers_of_a_suffixed_name_follows_what_the_index_holds() {
+        let root = unique_test_root("graph-importers-suffixed-name");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("app")).expect("create package dir");
+        let sources = [
+            ("app/__init__.py", ""),
+            ("app/sio.py", "def emit(event):\n    return event\n"),
+            ("app/go.py", "def emit(event):\n    return event\n"),
+            ("app/config.py", "DEBUG = True\n"),
+            ("main.py", "import app\nfrom app import config\n"),
+            ("server.py", "from app.sio import emit\n"),
+            ("gopher.py", "from app.go import emit\n"),
+            ("client.py", "from extpkg.sio import emit\n"),
+            ("other.py", "import extpkg\n"),
+            ("geometry.sio", "pub fn area() -> i64 { 1 }\n"),
+            (
+                "main.sio",
+                "use geometry::{area}\nfn main() -> i64 { area() }\n",
+            ),
+        ];
+        let mut files = Vec::new();
+        for (path, source) in sources {
+            fs::write(root.join(path), source).expect("write source");
+            let mut record = python_file_record(path);
+            if path.ends_with(".sio") {
+                record.language = SourceLanguage::Sounio;
+            }
+            files.push(record);
+        }
+        let index = RepoIndex {
+            version: 1,
+            root: root.display().to_string(),
+            indexed_at: "2026-03-29T00:00:00Z".to_string(),
+            files,
+            deploy_targets: Vec::new(),
+            profiles: Vec::new(),
+            secret_sets: Vec::new(),
+            env_files: Vec::new(),
+            cross_language: Default::default(),
+            k8s_configmaps: Vec::new(),
+        };
+
+        for (needle, importer) in [
+            ("app.sio", "server.py"),
+            ("app.go", "gopher.py"),
+            ("extpkg.sio", "client.py"),
+            ("geometry.sio", "main.sio"),
+        ] {
+            let envelope = query_importers_of(&index, &root, needle)
+                .unwrap_or_else(|error| panic!("importers-of {needle}: {error}"));
+            assert_eq!(
+                importer_paths(&envelope),
+                [importer],
+                "importers-of {needle}: {}",
+                envelope.summary
+            );
+        }
     }
 
     fn python_file_record(path: &str) -> crate::model::FileRecord {

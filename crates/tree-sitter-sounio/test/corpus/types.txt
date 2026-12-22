@@ -1,0 +1,377 @@
+=======================
+Pointers and references
+=======================
+
+type A = &T
+type B = &!T
+type C = &![f64; 4]
+type D = *mut i8
+type E = *const T
+type F = &'static str
+
+---
+
+(source_file
+  (type_item
+    name: (type_identifier)
+    type: (reference_type
+      type: (type_identifier)))
+  (type_item
+    name: (type_identifier)
+    type: (reference_type
+      type: (type_identifier)))
+  (type_item
+    name: (type_identifier)
+    type: (reference_type
+      type: (array_type
+        element: (primitive_type)
+        length: (integer_literal))))
+  (type_item
+    name: (type_identifier)
+    type: (pointer_type
+      type: (primitive_type)))
+  (type_item
+    name: (type_identifier)
+    type: (pointer_type
+      type: (type_identifier)))
+  (type_item
+    name: (type_identifier)
+    type: (reference_type
+      (lifetime)
+      type: (primitive_type))))
+
+====================
+Generic types
+====================
+
+type A = V<T>
+type B = V<V<i64>>
+type C = M<f64, 3, "unit", true>
+type D = a::b::V<T>
+
+---
+
+(source_file
+  (type_item
+    name: (type_identifier)
+    type: (generic_type
+      type: (type_identifier)
+      type_arguments: (type_arguments
+        (type_identifier))))
+  (type_item
+    name: (type_identifier)
+    type: (generic_type
+      type: (type_identifier)
+      type_arguments: (type_arguments
+        (generic_type
+          type: (type_identifier)
+          type_arguments: (type_arguments
+            (primitive_type))))))
+  (type_item
+    name: (type_identifier)
+    type: (generic_type
+      type: (type_identifier)
+      type_arguments: (type_arguments
+        (primitive_type)
+        (integer_literal)
+        (string_literal)
+        (boolean_literal))))
+  (type_item
+    name: (type_identifier)
+    type: (generic_type
+      type: (scoped_type_identifier
+        path: (scoped_identifier
+          path: (identifier)
+          name: (identifier))
+        name: (type_identifier))
+      type_arguments: (type_arguments
+        (type_identifier)))))
+
+============================
+Tuples, arrays and functions
+============================
+
+type A = ()
+type B = (T)
+type C = (T, U,)
+type D = [T]
+type E = fn(T, U) -> !
+type F = ?T
+
+---
+
+(source_file
+  (type_item
+    name: (type_identifier)
+    type: (unit_type))
+  (type_item
+    name: (type_identifier)
+    type: (parenthesized_type
+      (type_identifier)))
+  (type_item
+    name: (type_identifier)
+    type: (tuple_type
+      (type_identifier)
+      (type_identifier)))
+  (type_item
+    name: (type_identifier)
+    type: (array_type
+      element: (type_identifier)))
+  (type_item
+    name: (type_identifier)
+    type: (function_type
+      parameters: (parameters
+        (type_identifier)
+        (type_identifier))
+      return_type: (never_type)))
+  (type_item
+    name: (type_identifier)
+    type: (optional_type
+      (type_identifier))))
+
+====================
+Units of measure
+====================
+
+type A = m^2
+type B = mol/cm^3
+type C = cal/(mol*K)
+type D = f64<m/s>
+
+---
+
+(source_file
+  (type_item
+    name: (type_identifier)
+    type: (unit_expression
+      (unit_power
+        (type_identifier)
+        (integer_literal))))
+  (type_item
+    name: (type_identifier)
+    type: (unit_expression
+      (type_identifier)
+      (unit_power
+        (type_identifier)
+        (integer_literal))))
+  (type_item
+    name: (type_identifier)
+    type: (unit_expression
+      (type_identifier)
+      (unit_group
+        (type_identifier)
+        (type_identifier))))
+  (type_item
+    name: (type_identifier)
+    type: (generic_type
+      type: (primitive_type)
+      type_arguments: (type_arguments
+        (unit_expression
+          (type_identifier)
+          (type_identifier))))))
+
+======================================================
+A cast to a primitive type leaves the division outside
+======================================================
+
+fn f() {
+    x as f64 / 100.0
+    x as f64 * y
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (expression_statement
+        (binary_expression
+          left: (type_cast_expression
+            value: (identifier)
+            type: (primitive_type))
+          right: (float_literal)))
+      (expression_statement
+        (binary_expression
+          left: (type_cast_expression
+            value: (identifier)
+            type: (primitive_type))
+          right: (identifier))))))
+
+====================
+Refinements
+====================
+
+type A = { x: f64 | x > 0.0 && x < 1.0 }
+type B = { : f64 | true }
+
+---
+
+(source_file
+  (type_item
+    name: (type_identifier)
+    type: (refinement_type
+      name: (identifier)
+      type: (primitive_type)
+      predicate: (binary_expression
+        left: (binary_expression
+          left: (identifier)
+          right: (float_literal))
+        right: (binary_expression
+          left: (identifier)
+          right: (float_literal)))))
+  (type_item
+    name: (type_identifier)
+    type: (refinement_type
+      type: (primitive_type)
+      predicate: (boolean_literal))))
+
+====================
+Knowledge
+====================
+
+type A = Knowledge<f64>
+type B = Knowledge[f64, ε < 0.05, Valid(until), Measured]
+type C = Knowledge[f64, ε=⊥]
+type D = Knowledge<f64 where { confidence >= 0.95; unit subclass_of Mass }>
+
+---
+
+(source_file
+  (type_item
+    name: (type_identifier)
+    type: (knowledge_type
+      type: (primitive_type)))
+  (type_item
+    name: (type_identifier)
+    type: (knowledge_type
+      type: (primitive_type)
+      (uncertainty_bound
+        name: (identifier)
+        value: (float_literal))
+      (validity_condition
+        (identifier))
+      (provenance)))
+  (type_item
+    name: (type_identifier)
+    type: (knowledge_type
+      type: (primitive_type)
+      (uncertainty_bound
+        name: (identifier)
+        value: (unknown_uncertainty))))
+  (type_item
+    name: (type_identifier)
+    type: (knowledge_type
+      type: (primitive_type)
+      (knowledge_constraint_list
+        (knowledge_constraint
+          name: (identifier)
+          value: (float_literal))
+        (knowledge_constraint
+          name: (identifier)
+          superclass: (type_identifier))))))
+
+========================
+Conditional independence
+========================
+
+type A = IndepKnowledge<f64, X, Y | Z>
+type B = IndepKnowledge<f64, X, Y | {Z, W}>
+
+---
+
+(source_file
+  (type_item
+    name: (type_identifier)
+    type: (generic_type
+      type: (type_identifier)
+      type_arguments: (type_arguments
+        (primitive_type)
+        (type_identifier)
+        (type_identifier)
+        (conditioning_set
+          (type_identifier)))))
+  (type_item
+    name: (type_identifier)
+    type: (generic_type
+      type: (type_identifier)
+      type_arguments: (type_arguments
+        (primitive_type)
+        (type_identifier)
+        (type_identifier)
+        (conditioning_set
+          (type_identifier)
+          (type_identifier))))))
+
+====================
+Channels
+====================
+
+fn f(a: chan Ping, b: chan) -> chan { a }
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (channel_type
+          protocol: (type_identifier)))
+      (parameter
+        name: (identifier)
+        type: (type_identifier)))
+    return_type: (type_identifier)
+    body: (block
+      (expression_statement
+        (identifier)))))
+
+===========================================
+A cast to a unit takes the whole unit chain
+===========================================
+
+unit m
+unit s
+unit kg
+
+fn main() -> i64 {
+    let v = 12.0 as m^2/s
+    let w = 3.0 as kg*m/s
+    0
+}
+
+---
+
+(source_file
+  (unit_item
+    name: (type_identifier))
+  (unit_item
+    name: (type_identifier))
+  (unit_item
+    name: (type_identifier))
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (primitive_type)
+    body: (block
+      (let_declaration
+        pattern: (identifier)
+        value: (type_cast_expression
+          value: (float_literal)
+          type: (unit_expression
+            (unit_power
+              (type_identifier)
+              (integer_literal))
+            (type_identifier))))
+      (let_declaration
+        pattern: (identifier)
+        value: (type_cast_expression
+          value: (float_literal)
+          type: (unit_expression
+            (type_identifier)
+            (type_identifier)
+            (type_identifier))))
+      (expression_statement
+        (integer_literal)))))

@@ -10,17 +10,18 @@ use std::collections::BTreeSet;
 
 use crate::code_graph::looks_like_python_module_spec;
 
-const SOURCE_SUFFIXES: [&str; 32] = [
+const SOURCE_SUFFIXES: [&str; 33] = [
     ".py", ".rs", ".ts", ".tsx", ".js", ".cs", ".csx", ".razor", ".cshtml", ".go", ".c", ".h",
     ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx", ".sh", ".bash", ".java", ".kt", ".kts", ".html",
-    ".htm", ".css", ".swift", ".ttl", ".owl", ".jsonld", ".rdf", ".n3",
+    ".htm", ".css", ".swift", ".ttl", ".owl", ".jsonld", ".rdf", ".n3", ".sio",
 ];
 
 /// Identity-preserving aliases for one `importers-of` needle.
 ///
 /// Path ↔ dotted Python module, with/without a source suffix. Does not add
 /// the last path segment: that is what collided on short names in a monorepo.
-pub(crate) fn import_query_aliases(needle: &str) -> BTreeSet<String> {
+/// `dotted_module` is the answer of [`needle_is_dotted_module`].
+pub(crate) fn import_query_aliases(needle: &str, dotted_module: bool) -> BTreeSet<String> {
     let mut keys = BTreeSet::new();
     let normalized = normalize_importer_needle(needle);
     if normalized.is_empty() {
@@ -28,7 +29,7 @@ pub(crate) fn import_query_aliases(needle: &str) -> BTreeSet<String> {
     }
     keys.insert(normalized.clone());
     let without_ext = strip_source_suffix(&normalized);
-    let has_source_suffix = without_ext != normalized.as_str();
+    let has_source_suffix = !dotted_module && without_ext != normalized.as_str();
     if normalized.contains('/') || has_source_suffix {
         keys.insert(without_ext.to_string());
         keys.insert(without_ext.replace('/', "."));
@@ -46,10 +47,41 @@ pub(crate) fn import_query_aliases(needle: &str) -> BTreeSet<String> {
     keys
 }
 
-/// True when the needle itself is a file path, not a module or symbol name.
-pub(crate) fn needle_looks_like_path(needle: &str) -> bool {
+pub(crate) fn needle_looks_like_path(needle: &str, dotted_module: bool) -> bool {
     let normalized = normalize_importer_needle(needle);
-    normalized.contains('/') || strip_source_suffix(&normalized) != normalized.as_str()
+    normalized.contains('/')
+        || (!dotted_module && strip_source_suffix(&normalized) != normalized.as_str())
+}
+
+/// Whether a needle that ends in a source suffix is a Python module instead.
+///
+/// `app.sio` is a Sounio file, or the module `sio` of the package `app`; the
+/// same holds for `app.go` and `app.c`. Read as a file, its aliases include
+/// `app`, and every importer of the package is reported. The index decides:
+/// a needle that names no indexed file and whose dotted reading names an
+/// indexed Python module is that module. So is a `.sio` needle when no
+/// indexed file is called that, wherever the package lives.
+///
+/// `indexed` says whether a path is in the index, `named` whether some
+/// indexed file has that file name.
+pub(crate) fn needle_is_dotted_module(
+    needle: &str,
+    indexed: impl Fn(&str) -> bool,
+    named: impl Fn(&str) -> bool,
+) -> bool {
+    let normalized = normalize_importer_needle(needle);
+    if normalized.contains('/')
+        || strip_source_suffix(&normalized) == normalized.as_str()
+        || !looks_like_python_module_spec(&normalized)
+        || indexed(&normalized)
+    {
+        return false;
+    }
+    if normalized.ends_with(".sio") && !named(&normalized) {
+        return true;
+    }
+    let as_path = normalized.replace('.', "/");
+    indexed(&format!("{as_path}.py")) || indexed(&format!("{as_path}/__init__.py"))
 }
 
 pub(crate) fn normalize_importer_needle(needle: &str) -> String {
@@ -113,7 +145,7 @@ mod tests {
 
     #[test]
     fn import_query_aliases_preserve_module_identity() {
-        let dotted = import_query_aliases("cartridges.c4gym.seed_cobranca");
+        let dotted = import_query_aliases("cartridges.c4gym.seed_cobranca", false);
         assert!(dotted.contains("cartridges.c4gym.seed_cobranca"));
         assert!(dotted.contains("cartridges/c4gym/seed_cobranca"));
         assert!(dotted.contains("cartridges/c4gym/seed_cobranca.py"));
@@ -122,13 +154,44 @@ mod tests {
             "must not add last-segment aliases: {dotted:?}"
         );
 
-        let path = import_query_aliases("cartridges/c4gym/seed_cobranca.py");
+        let path = import_query_aliases("cartridges/c4gym/seed_cobranca.py", false);
         assert!(path.contains("cartridges/c4gym/seed_cobranca.py"));
         assert!(path.contains("cartridges.c4gym.seed_cobranca"));
         assert!(
             !path.contains("seed_cobranca.py"),
             "must not add basename aliases: {path:?}"
         );
+    }
+
+    #[test]
+    fn the_index_decides_between_a_file_and_a_dotted_module() {
+        let python = |path: &str| matches!(path, "app/sio.py" | "app/go/__init__.py");
+        let no_such_name = |_: &str| false;
+        let dotted = |needle| needle_is_dotted_module(needle, python, no_such_name);
+        assert!(dotted("app.sio"));
+        assert!(dotted("app.go"));
+        assert!(!dotted("app.rs"), "no such module");
+        assert!(!dotted("app/sio.sio"), "a path");
+        assert!(!dotted("app.sio.extra"), "no suffix");
+        assert!(dotted("extpkg.sio"), "no file is called that");
+        assert!(!dotted("extpkg.go"), "as before `.sio` was a suffix");
+
+        let both = |path: &str| matches!(path, "app.sio" | "app/sio.py");
+        assert!(
+            !needle_is_dotted_module("app.sio", both, no_such_name),
+            "the file is indexed"
+        );
+        let nested = |name: &str| name == "gauge.sio";
+        assert!(
+            !needle_is_dotted_module("gauge.sio", python, nested),
+            "a file in some directory is called that"
+        );
+
+        let module = import_query_aliases("app.sio", true);
+        assert!(module.contains("app/sio.py") && !module.contains("app"));
+        assert!(!needle_looks_like_path("app.sio", true));
+        let file = import_query_aliases("app.sio", false);
+        assert!(file.contains("app") && needle_looks_like_path("app.sio", false));
     }
 
     #[test]
@@ -142,7 +205,7 @@ mod tests {
                 &specifiers,
                 &names,
                 &paths,
-                &import_query_aliases("cartridges.c4gym.seed_cobranca")
+                &import_query_aliases("cartridges.c4gym.seed_cobranca", false)
             ),
             Some("specifier")
         );
@@ -151,7 +214,7 @@ mod tests {
                 &specifiers,
                 &names,
                 &paths,
-                &import_query_aliases("seed_c4_cobranca_agent")
+                &import_query_aliases("seed_c4_cobranca_agent", false)
             ),
             Some("imported-name")
         );
@@ -160,7 +223,7 @@ mod tests {
                 &specifiers,
                 &names,
                 &paths,
-                &import_query_aliases("cartridges/c4gym/seed_cobranca.py")
+                &import_query_aliases("cartridges/c4gym/seed_cobranca.py", false)
             ),
             Some("specifier")
         );
@@ -169,7 +232,7 @@ mod tests {
                 &specifiers,
                 &names,
                 &paths,
-                &import_query_aliases("seed_cobranca")
+                &import_query_aliases("seed_cobranca", false)
             ),
             None
         );

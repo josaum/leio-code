@@ -83,6 +83,7 @@ pub mod playbook;
 pub mod query;
 pub mod search;
 pub mod sidecar;
+mod sounio;
 pub mod ui;
 pub mod update;
 pub mod value_resolution;

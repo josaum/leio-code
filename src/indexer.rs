@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::LazyLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -52,7 +53,8 @@ use crate::search;
 // re-running `extract_env_vars`, so the version must bump to force a
 // re-extract of cached Python files.
 // Bumped 19 → 20: rebuild Windows indexes with slash-separated file paths.
-const INDEX_VERSION: u32 = 20;
+// Bumped 20 → 21: Sounio source-language variant.
+const INDEX_VERSION: u32 = 21;
 
 /// Public accessor for the indexer's schema version. Used by report-rendering
 /// callers (e.g. `diagnostics::RunMeta`) so they don't need a `pub` constant.
@@ -424,8 +426,33 @@ pub fn build_or_update_index(root: &Path, index_path: &Path, quiet: bool) -> Res
             continue;
         }
 
-        let content = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
+        let content = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            // Binary data under a source name: `.sio` is also an event-data
+            // format, `.ts` a video stream. The file is recorded without a
+            // language, so that the run goes on and the index stays fresh.
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                if !quiet {
+                    eprintln!("skipped {rel}: not valid UTF-8");
+                }
+                files.push(FileRecord {
+                    path: rel,
+                    language: SourceLanguage::Text,
+                    bytes,
+                    modified_unix_ms,
+                    symbols: Vec::new(),
+                    env_vars: Vec::new(),
+                    redis_keys: Vec::new(),
+                    subprocess_calls: Vec::new(),
+                    http_calls: Vec::new(),
+                    unresolved_edges: Vec::new(),
+                });
+                continue;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("failed to read {}", path.display()));
+            }
+        };
         let language = detect_language(&path);
         let symbols = extract_symbols(&rel, language, &content);
         let env_vars = extract_env_vars(&rel, language, &content);
@@ -746,10 +773,20 @@ fn should_skip_large_file(path: &Path, size: u64) -> bool {
     match extension {
         "json" => size > 512 * 1024,
         "yaml" | "yml" | "toml" => size > 256 * 1024,
+        _ => size > max_source_bytes(path),
+    }
+}
+
+/// The largest source file the index reads. Queries that go back to the file
+/// use the same bound, so every symbol the index returns can also be shown.
+pub(crate) fn max_source_bytes(path: &Path) -> u64 {
+    match path.extension().and_then(|value| value.to_str()) {
         // Same cap as `knowledge_graph::MAX_RDF_BYTES` so a repo ontology that
         // the formal store loads is not silently dropped from `find symbol`.
-        "ttl" | "owl" | "jsonld" | "rdf" | "nt" | "nq" | "trig" | "n3" => size > 8 * 1024 * 1024,
-        _ => size > 2 * 1024 * 1024,
+        Some("ttl" | "owl" | "jsonld" | "rdf" | "nt" | "nq" | "trig" | "n3") => 8 * 1024 * 1024,
+        // Sounio compiles itself, and two files of its compiler pass 2 MiB.
+        Some("sio") => 8 * 1024 * 1024,
+        _ => 2 * 1024 * 1024,
     }
 }
 
@@ -882,6 +919,7 @@ fn detect_language(path: &Path) -> SourceLanguage {
         Some("sql") => SourceLanguage::Sql,
         Some("env") => SourceLanguage::Env,
         Some("ttl" | "owl" | "jsonld" | "rdf" | "nt" | "nq" | "trig" | "n3") => SourceLanguage::Rdf,
+        Some("sio") => SourceLanguage::Sounio,
         _ => SourceLanguage::Text,
     }
 }
@@ -973,7 +1011,6 @@ pub(crate) fn extract_symbols(
         parser_source.as_ref(),
         path,
         language,
-        None,
         &mut out,
     );
     dedupe_symbols(out)
@@ -1110,14 +1147,54 @@ mod css_line_tests {
     }
 }
 
+/// Visits every node in source order. The walk keeps its own stack: a deeply
+/// nested tree, which error recovery can build from flat source, must not be
+/// able to overflow the thread's.
 fn walk_symbols(
+    root: Node<'_>,
+    source: &str,
+    path: &str,
+    language: SourceLanguage,
+    out: &mut Vec<SymbolOccurrence>,
+) {
+    let mut cursor = root.walk();
+    // The type whose methods are being read, for each open node.
+    let mut scopes: Vec<Option<Rc<str>>> = Vec::new();
+    loop {
+        let enclosing_type = scopes.last().cloned().flatten();
+        scopes.push(visit_symbol(
+            cursor.node(),
+            source,
+            path,
+            language,
+            enclosing_type,
+            out,
+        ));
+        if cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            scopes.pop();
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return;
+            }
+        }
+    }
+}
+
+/// Records the symbol `node` declares, if any, and returns the scope its
+/// children are in.
+fn visit_symbol(
     node: Node<'_>,
     source: &str,
     path: &str,
     language: SourceLanguage,
-    enclosing_type: Option<&str>,
+    enclosing_type: Option<Rc<str>>,
     out: &mut Vec<SymbolOccurrence>,
-) {
+) -> Option<Rc<str>> {
     if let Some(kind) = symbol_kind(language, node.kind())
         && let Some(name_node) = symbol_name_node(language, node)
         && let Ok(name) = name_node.utf8_text(source.as_bytes())
@@ -1125,7 +1202,7 @@ fn walk_symbols(
         let trimmed = name.trim();
         if !trimmed.is_empty() {
             let (effective_kind, qual_name) =
-                resolve_method_scope(language, kind, enclosing_type, trimmed);
+                resolve_method_scope(language, kind, enclosing_type.as_deref(), trimmed);
             out.push(SymbolOccurrence {
                 name: trimmed.to_string(),
                 kind: effective_kind,
@@ -1140,22 +1217,17 @@ fn walk_symbols(
     // Function-like nodes open a fresh local scope — anything nested inside
     // their body (helper `fn`, inner `def`, closure-local helpers) belongs
     // to that body, not to the enclosing impl / class. Reset before
-    // recursing so a Rust `impl Foo { fn bar() { fn helper() {} } }` gives
+    // descending so a Rust `impl Foo { fn bar() { fn helper() {} } }` gives
     // `helper` no qual_name.
     //
     // Otherwise `scope_type_name` returns a fresh type-bearing scope (impl /
     // class / trait); when it doesn't, descendants inherit the current one.
-    let scoped = scope_type_name(language, node, source);
-    let next_scope: Option<&str> = if opens_local_scope(language, node.kind()) {
-        None
-    } else {
-        scoped.as_deref().or(enclosing_type)
-    };
-
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        walk_symbols(child, source, path, language, next_scope, out);
+    if opens_local_scope(language, node.kind()) {
+        return None;
     }
+    scope_type_name(language, node, source)
+        .map(Rc::from)
+        .or(enclosing_type)
 }
 
 fn symbol_name_node<'a>(language: SourceLanguage, node: Node<'a>) -> Option<Node<'a>> {
@@ -1222,6 +1294,7 @@ fn scope_type_name(language: SourceLanguage, node: Node<'_>, source: &str) -> Op
                 .map(|name| name.trim().to_string())
                 .filter(|name| !name.is_empty())
         }
+        (SourceLanguage::Sounio, _) => crate::sounio::method_scope(node, source),
         (SourceLanguage::Rust, "trait_item") => node
             .child_by_field_name("name")
             .and_then(|child| child.utf8_text(bytes).ok())
@@ -1256,7 +1329,7 @@ fn scope_type_name(language: SourceLanguage, node: Node<'_>, source: &str) -> Op
 }
 
 /// Promote `Function` symbols to `Method` and attach a qualified `Type::name`
-/// (Rust) or `Type.name` (others) when they sit inside an enclosing impl /
+/// (Rust, Sounio) or `Type.name` (others) when they sit inside an enclosing impl /
 /// trait / class scope. `method_definition` symbols are already classified as
 /// `Method` but still need the qualifier; pre-existing non-function symbols
 /// pass through unchanged.
@@ -1283,7 +1356,7 @@ fn resolve_method_scope(
     }
 
     let separator = match language {
-        SourceLanguage::Rust => "::",
+        SourceLanguage::Rust | SourceLanguage::Sounio => "::",
         _ => ".",
     };
     (effective_kind, Some(format!("{ty}{separator}{name}")))
@@ -1384,6 +1457,7 @@ fn symbol_kind(language: SourceLanguage, node_kind: &str) -> Option<SymbolKind> 
             "enum_declaration" => Some(SymbolKind::Enum),
             _ => None,
         },
+        SourceLanguage::Sounio => crate::sounio::symbol_kind(node_kind),
         _ => None,
     }
 }
@@ -1882,6 +1956,7 @@ fn ts_language(language: SourceLanguage) -> Option<Language> {
         SourceLanguage::Html => Some(tree_sitter_html::LANGUAGE.into()),
         SourceLanguage::Css => Some(tree_sitter_css::LANGUAGE.into()),
         SourceLanguage::Swift => Some(tree_sitter_swift::LANGUAGE.into()),
+        SourceLanguage::Sounio => Some(tree_sitter_sounio::LANGUAGE.into()),
         _ => None,
     }
 }
@@ -2169,6 +2244,118 @@ mod tests {
         fs::write(root.path().join("large.json"), vec![b' '; 512 * 1024 + 1])
             .expect("write oversized source");
         assert!(load_fresh_index(root.path(), &index_path).is_some());
+    }
+
+    /// `.sio` is also the extension of a binary event-data format. Before
+    /// Sounio was indexed such a file was not looked at; it must not fail
+    /// the run now.
+    #[test]
+    fn a_source_name_on_binary_data_does_not_fail_the_index() {
+        let root = tempfile::tempdir().expect("temporary repository");
+        fs::write(root.path().join("events.sio"), [0x00, 0xff, 0xfe, 0xc3]).expect("binary");
+        fs::write(root.path().join("ok.py"), "def ok():\n    return 1\n").expect("source");
+        let index_path = default_index_path(root.path());
+
+        let index = build_or_update_index(root.path(), &index_path, true).expect("build index");
+        let mut found: Vec<_> = index
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.language, file.symbols.len()))
+            .collect();
+        found.sort_by_key(|(path, ..)| *path);
+        assert_eq!(
+            found,
+            [
+                ("events.sio", SourceLanguage::Text, 0),
+                ("ok.py", SourceLanguage::Python, 1)
+            ]
+        );
+        assert!(
+            load_fresh_index(root.path(), &index_path).is_some(),
+            "the binary file must not make the index stale"
+        );
+    }
+
+    #[test]
+    fn large_sounio_sources_are_indexed_up_to_their_own_limit() {
+        let limit = max_source_bytes(Path::new("a.sio"));
+        assert!(limit > max_source_bytes(Path::new("a.rs")));
+        assert!(!should_skip_large_file(Path::new("a.sio"), limit));
+        assert!(should_skip_large_file(Path::new("a.sio"), limit + 1));
+    }
+
+    #[test]
+    fn sounio_symbols_carry_kinds_and_method_scopes() {
+        let source = "\
+module demo::shapes
+pub struct Point { x: f64 }
+impl Boxed<T> {
+    fn get(self: &Boxed<T>) -> T {
+        self.value
+    }
+}
+effect State { fn put(value: i64) -> unit }
+unit furlong = 201.168 * m
+type Pair = (i64, i64)
+let LIMIT: i64 = 3
+fn main() -> i64 with IO { 0 }
+impl demo::Point {
+    fn norm(self: &Point) -> f64 { self.x }
+}
+study Trial {
+    analysis {
+        hypothesis H1 { outcome: bp, direction: less, effect_size: 0.3 },
+    }
+}
+transition_protocol Wean for T under P {
+    step one { value: f(1) }
+}
+";
+        let symbols = extract_symbols("demo.sio", SourceLanguage::Sounio, source);
+        let found: Vec<_> = symbols
+            .iter()
+            .map(|symbol| {
+                let qual_name = symbol.qual_name.as_deref();
+                (symbol.line, symbol.kind, qual_name.unwrap_or(&symbol.name))
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (1, SymbolKind::Module, "demo::shapes"),
+                (2, SymbolKind::Struct, "Point"),
+                (4, SymbolKind::Method, "Boxed::get"),
+                (8, SymbolKind::Interface, "State"),
+                (8, SymbolKind::Method, "State::put"),
+                (9, SymbolKind::TypeAlias, "furlong"),
+                (10, SymbolKind::TypeAlias, "Pair"),
+                (11, SymbolKind::Constant, "LIMIT"),
+                (12, SymbolKind::Function, "main"),
+                (14, SymbolKind::Method, "Point::norm"),
+                (16, SymbolKind::Module, "Trial"),
+                (18, SymbolKind::Constant, "H1"),
+                (21, SymbolKind::Constant, "Wean"),
+                (22, SymbolKind::Constant, "one"),
+            ]
+        );
+    }
+
+    #[test]
+    fn deeply_nested_sources_do_not_overflow_the_stack() {
+        let depth = 100_000;
+        let source = format!(
+            "fn deep() -> i64 {{ {}1{} }}\nfn after() -> i64 {{ 0 }}\n",
+            "(".repeat(depth),
+            ")".repeat(depth)
+        );
+        for (path, language) in [
+            ("deep.rs", SourceLanguage::Rust),
+            ("deep.sio", SourceLanguage::Sounio),
+        ] {
+            let symbols = extract_symbols(path, language, &source);
+            let names: Vec<_> = symbols.iter().map(|symbol| symbol.name.as_str()).collect();
+            assert_eq!(names, ["deep", "after"], "{path}");
+        }
     }
 
     #[test]

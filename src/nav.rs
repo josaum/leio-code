@@ -295,14 +295,15 @@ fn read_source_window(
     anyhow::ensure!(path.starts_with(&root), "source path escapes repository");
     let file = fs::File::open(&path)?;
     let metadata = file.metadata()?;
+    let max_bytes = crate::indexer::max_source_bytes(&path);
     anyhow::ensure!(
-        metadata.is_file() && metadata.len() <= 2 * 1024 * 1024,
+        metadata.is_file() && metadata.len() <= max_bytes,
         "source file is not a bounded regular file"
     );
     let mut bytes = Vec::new();
-    file.take(2 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
     anyhow::ensure!(
-        bytes.len() <= 2 * 1024 * 1024,
+        bytes.len() as u64 <= max_bytes,
         "source file grew beyond read bound"
     );
     let text = std::str::from_utf8(&bytes).context("source is not UTF-8")?;

@@ -1,6 +1,6 @@
 # LEIO Code — Engineering OS & Repository Guidelines
 
-Canonical engineering index and always-on Antigravity rules for `josaum/leio-code` (`v2.7.3`, dual `MIT OR Apache-2.0`, Rust `1.98.1`, Edition `2024`).
+Canonical engineering index and always-on Antigravity rules for `josaum/leio-code` (`v2.8.0`, dual `MIT OR Apache-2.0`, Rust `1.98.1`, Edition `2024`).
 
 For LEIO Code tool routing and session discipline, follow [`skills/leio-code/SKILL.md`](skills/leio-code/SKILL.md) (the sole routing contract; see also [`GEMINI.md`](GEMINI.md) and [`docs/AGENT-ROUTING.md`](docs/AGENT-ROUTING.md)).
 
@@ -14,7 +14,7 @@ For LEIO Code tool routing and session discipline, follow [`skills/leio-code/SKI
 ## Hard Invariants (Registry: `docs/engineering/INVARIANTS.md`, `INV-001`–`INV-012`)
 
 - **`INV-001` (Single Agent Routing Home):** `skills/leio-code/SKILL.md` is the sole LEIO tool-routing contract (`tests/test_agent_routing_home.py`, `tests/test_instruction_distribution.py`).
-- **`INV-002` & `INV-003` (Toolchain Pin & Manifest Coherence):** `rust-toolchain.toml` pins exact `1.98.1` (`rust-toolchain-pin-coherence` doctor); all 17 first-party version surfaces + `CHANGELOG.md` match `2.7.3` (`self-contract` & `leio-release-coherence` doctors).
+- **`INV-002` & `INV-003` (Toolchain Pin & Manifest Coherence):** `rust-toolchain.toml` pins exact `1.98.1` (`rust-toolchain-pin-coherence` doctor); all 17 first-party version surfaces + `CHANGELOG.md` match `2.8.0` (`self-contract` & `leio-release-coherence` doctors).
 - **`INV-004` (Tracked Skill Contract):** Every git-tracked `SKILL.md` (including `.agents/skills/*/SKILL.md`) must be registered in `skills/registry.toml`, ship a quoted `agents/openai.yaml` mentioning `$<name>`, stay `< 500` lines, and resolve tracked links (`skill-contract` doctor).
 - **`INV-005` & `INV-006` (Anchored Knowledge & Local/Hosted Boundary):** `leio-knowledge-core` sets `meta.grounded = true` strictly on non-empty Oxigraph SPARQL bindings (otherwise refuses with `confidence = 0`); hosted Apps SDK exposes only the 9 read-only remapped surfaces + hosted tools (`apps-sdk/surface-parity.test.js`); `conversation` never writes transcripts.
 - **`INV-007` & `INV-008` (Read-Only Checkouts & Harness Bus/SHM):** Honor `LEIO_INDEX_PATH` / `--index-path` and `LEIO_CODE_BIN`; Arrow Flight `SemanticBus` enforces `1..=4096` rows, `<= 2 MiB`/publish, `<= 128 MiB` cap, atomic snapshots, `0700`/`0600` paths; SHM ABI v2 and integration gates fail closed with `SIGReg` isotropy + SHA-256 digests.
@@ -40,6 +40,7 @@ python3 .agents/scripts/validate_swe_os.py --strict
 
 - `src/` — `leio-code` Rust CLI/lib (indexer, code graph, FCA lattice, knowledge/ontology, JSON-LD, Arrow IPC, doctors, nav, watcher).
 - `crates/leio-harness/` & `crates/leio-knowledge-core/` — Arrow Flight `SemanticBus` + SHM ABI v2 + `EmbeddingGEPA`/`SIGReg` harness, and embeddable Oxigraph `0.5.10` formal knowledge core.
+- `crates/tree-sitter-sounio/` — Sounio (`.sio`) grammar. Edit `grammar.js` and `src/scanner.c`; `src/parser.c` is generated (see its `README.md`).
 - `mcp/` & `apps-sdk/` — 19-tool local stdio MCP server and hosted Streamable HTTP Apps SDK adapter.
 - `skills/`, `agents/`, `hooks/`, `packaging/`, `tools/leio-self-doctors/` — Plugin routing skills, doctor subagents, SessionStart hook, multi-host packaging, and repo-local native doctors.
 - `docs/{engineering,adr,research}/`, `papers/`, `benchmarks/`, `.agents/` — Living Engineering OS governance, ICSE/ICLR manuscripts, evaluation suites, scoped rules, hooks, and validator.

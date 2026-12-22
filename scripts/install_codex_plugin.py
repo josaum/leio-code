@@ -50,6 +50,7 @@ INCLUDED_PATHS = (
     "artifacts",
     "crates/leio-harness",
     "crates/leio-knowledge-core",
+    "crates/tree-sitter-sounio",
 )
 
 

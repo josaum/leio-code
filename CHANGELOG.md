@@ -4,13 +4,24 @@ All notable changes to LEIO Code. Format follows [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+## [2.8.0] — 2026-12-22
+
 ### Added
 
+- Sounio (`.sio`) is a supported language. The index lists functions, types, effects, units, ontology classes and the other declarations; the code graph resolves imports and calls by the compiler's own module and binding rules, so an edge names the function the compiled program calls. A method call is linked only when the receiver's type is written in the source (a typed parameter, `let` or module-level variable, a struct literal, a `T::new(..)` declared to return `T`, `self`); a call the rules cannot decide stays unresolved. The grammar is in `crates/tree-sitter-sounio`.
 - Added `contracts-and-docs` CI job in `.github/workflows/ci.yml` enforcing `scripts/check_doc_links.py`, `.agents/scripts/validate_swe_os.py --strict`, Python routing/distribution tests, `apps-sdk` tests, and stdio `mcp` tests (`TD-007`).
 - Aligned repository to the 3-tier Antigravity Engineering Operating System (`AGENTS.md`, scoped `.agents/rules/`, read-only specialist subagents, deterministic `.agents/hooks.json` & validator, opt-in `.githooks/commit-msg`, `.github/PULL_REQUEST_TEMPLATE.md`, and additive `docs/{engineering,adr,research}/`) plus synchronized four-repository integration ADR (`ADR-0001`).
 
 ### Fixed
 
+- A very deeply nested file can no longer overflow the stack and abort indexing or `export code-graph`.
+- `make install` and the other `make` targets run where `/bin/sh` is not bash (Debian, Ubuntu). They stopped at `set: Illegal option -o pipefail`.
+- A file with a source extension that is not valid UTF-8 no longer fails the whole index. It is listed with no symbols and reported as skipped.
+- `export code-graph` no longer slows down with the square of the nesting depth around a string literal in Python, JavaScript and TypeScript: a 12 KB chain of 2,000 concatenated strings took 51 s and takes 0.02 s.
+- `graph importers-of app.go` (or `app.c`, `app.sio`) reports the importers of the Python module `app.go` when the index holds that module and no such file. It used to report every importer of the package `app`.
+- The code graph names the function in a Rust `f::<T>()` call. It used to name the type argument.
+- RDF files between 2 and 8 MiB, which were already indexed, can now be read back by `nav` and `find text`.
+- Dead-code queries treat top-level `tests/`, `test/`, `__tests__/`, `benches/` and `examples/` directories like nested ones, as entry points.
 - Fixed broken relative link `../../src/graph.rs` → `../../src/code_graph.rs` in `papers/leio-code-icse/PAPER.md` so `scripts/check_doc_links.py` passes cleanly (`TD-001`).
 - Updated stale `"18-tool"` stdio MCP references in `README.md` and `docs/PUBLIC-SOURCE.md` to `"19-tool"` matching `schema/leio-code-mcp-service-descriptor.json` (`TD-002`).
 

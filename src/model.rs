@@ -246,6 +246,9 @@ pub enum SourceLanguage {
     /// RDF / OWL documents (`.ttl`, `.owl`, `.jsonld`, `.rdf`, `.nt`, `.nq`,
     /// `.trig`, `.n3`). Schema terms are extracted by [`crate::ontology`].
     Rdf,
+    /// Sounio (`.sio`). Grammar in `crates/tree-sitter-sounio`; import and call
+    /// scoping in `crate::sounio`.
+    Sounio,
 }
 
 impl SourceLanguage {
@@ -276,6 +279,7 @@ impl SourceLanguage {
             Self::Make => "make",
             Self::NpmScript => "npm_script",
             Self::Rdf => "rdf",
+            Self::Sounio => "sounio",
         }
     }
 }

@@ -1,0 +1,23 @@
+{
+  "$schema": "https://tree-sitter.github.io/tree-sitter/assets/schemas/config.schema.json",
+  "grammars": [
+    {
+      "name": "sounio",
+      "camelcase": "Sounio",
+      "scope": "source.sounio",
+      "path": ".",
+      "file-types": ["sio"],
+      "highlights": "queries/highlights.scm",
+      "tags": "queries/tags.scm"
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "license": "MIT OR Apache-2.0",
+    "description": "Sounio grammar for tree-sitter",
+    "links": { "repository": "https://github.com/josaum/leio-code" }
+  },
+  "bindings": {
+    "c": false, "go": false, "node": false, "python": false, "rust": true, "swift": false, "zig": false
+  }
+}

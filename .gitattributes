@@ -7,6 +7,10 @@
 *.ts text eol=lf
 *.py text eol=lf
 *.rs text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.scm text eol=lf
+*.sio text eol=lf
 *.toml text eol=lf
 *.json text eol=lf
 *.yml text eol=lf
@@ -14,3 +18,9 @@
 *.md text eol=lf
 Makefile* text eol=lf
 Dockerfile* text eol=lf
+
+# Written by `tree-sitter generate`; review grammar.js instead
+crates/tree-sitter-sounio/src/parser.c linguist-generated=true -diff
+crates/tree-sitter-sounio/src/grammar.json linguist-generated=true -diff
+crates/tree-sitter-sounio/src/node-types.json linguist-generated=true -diff
+crates/tree-sitter-sounio/src/tree_sitter/** linguist-generated=true -diff

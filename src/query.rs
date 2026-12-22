@@ -1084,7 +1084,7 @@ fn read_bounded_symbol_excerpt(
     let Ok(meta) = fs::metadata(&canon) else {
         return (None, None, start_line);
     };
-    if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+    if !meta.is_file() || meta.len() > crate::indexer::max_source_bytes(&canon) {
         return (None, None, start_line);
     }
     let Ok(text) = fs::read_to_string(&canon) else {
@@ -1143,7 +1143,7 @@ pub fn find_text(index: &RepoIndex, needle: &str) -> QueryEnvelope {
         let Ok(meta) = fs::metadata(&canon) else {
             continue;
         };
-        if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+        if !meta.is_file() || meta.len() > crate::indexer::max_source_bytes(&canon) {
             continue;
         }
         let Ok(content) = fs::read_to_string(&canon) else {

@@ -898,7 +898,7 @@ dependencies = [
 
 [[package]]
 name = "leio-code"
-version = "2.7.3"
+version = "2.8.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -938,6 +938,7 @@ dependencies = [
  "tree-sitter-javascript",
  "tree-sitter-python",
  "tree-sitter-rust",
+ "tree-sitter-sounio",
  "tree-sitter-swift",
  "tree-sitter-typescript",
  "unicode-normalization",
@@ -947,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "leio-knowledge-core"
-version = "2.7.3"
+version = "2.8.0"
 dependencies = [
  "anyhow",
  "oxigraph",
@@ -2090,6 +2091,14 @@ name = "tree-sitter-rust"
 version = "0.23.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca8ccb3e3a3495c8a943f6c3fd24c3804c471fd7f4f16087623c7fa4c0068e8a"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-sounio"
+version = "0.1.0"
 dependencies = [
  "cc",
  "tree-sitter-language",

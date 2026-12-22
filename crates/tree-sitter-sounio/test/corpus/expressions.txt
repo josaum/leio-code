@@ -1,0 +1,1070 @@
+=========================================
+Precedence follows the compiler, not Rust
+=========================================
+
+fn f() {
+    a + b * c
+    a..b + 1
+    a < b == c
+    a | b ^ c & d << e
+    a || b && c
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (expression_statement
+        (binary_expression
+          left: (identifier)
+          right: (binary_expression
+            left: (identifier)
+            right: (identifier))))
+      (expression_statement
+        (range_expression
+          (identifier)
+          (binary_expression
+            left: (identifier)
+            right: (integer_literal))))
+      (expression_statement
+        (binary_expression
+          left: (binary_expression
+            left: (identifier)
+            right: (identifier))
+          right: (identifier)))
+      (expression_statement
+        (binary_expression
+          left: (identifier)
+          right: (binary_expression
+            left: (identifier)
+            right: (binary_expression
+              left: (identifier)
+              right: (binary_expression
+                left: (identifier)
+                right: (identifier))))))
+      (expression_statement
+        (binary_expression
+          left: (identifier)
+          right: (binary_expression
+            left: (identifier)
+            right: (identifier)))))))
+
+=====================================
+A prefix operator binds before a cast
+=====================================
+
+fn f() {
+    -x as i64
+    -x.y
+    -x[0]
+    !a && b
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (expression_statement
+        (binary_expression
+          left: (binary_expression
+            left: (type_cast_expression
+              value: (unary_expression
+                argument: (identifier))
+              type: (primitive_type))
+            right: (field_expression
+              value: (identifier)
+              field: (field_identifier)))
+          right: (index_expression
+            value: (identifier)
+            index: (integer_literal))))
+      (expression_statement
+        (binary_expression
+          left: (unary_expression
+            argument: (identifier))
+          right: (identifier))))))
+
+====================
+Calls
+====================
+
+fn f() {
+    g()
+    g(1, h(2),)
+    a::b::c(1)
+    x.m(1)(2)
+    measure(value: 1.0, ε=0.9)
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (expression_statement
+        (call_expression
+          function: (identifier)
+          arguments: (arguments)))
+      (expression_statement
+        (call_expression
+          function: (identifier)
+          arguments: (arguments
+            (integer_literal)
+            (call_expression
+              function: (identifier)
+              arguments: (arguments
+                (integer_literal))))))
+      (expression_statement
+        (call_expression
+          function: (scoped_identifier
+            path: (scoped_identifier
+              path: (identifier)
+              name: (identifier))
+            name: (identifier))
+          arguments: (arguments
+            (integer_literal))))
+      (expression_statement
+        (call_expression
+          function: (call_expression
+            function: (field_expression
+              value: (identifier)
+              field: (field_identifier))
+            arguments: (arguments
+              (integer_literal)))
+          arguments: (arguments
+            (integer_literal))))
+      (expression_statement
+        (call_expression
+          function: (identifier)
+          arguments: (arguments
+            (named_argument
+              name: (identifier)
+              value: (float_literal))
+            (named_argument
+              name: (identifier)
+              value: (float_literal))))))))
+
+===============================
+Type arguments need a turbofish
+===============================
+
+fn f() {
+    g::<i64>(1)
+    x.m::<T, U>()
+    V::<T>::new()
+    a < b
+    W::<i64> { v: 1 }
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (expression_statement
+        (call_expression
+          function: (generic_function
+            function: (identifier)
+            type_arguments: (type_arguments
+              (primitive_type)))
+          arguments: (arguments
+            (integer_literal))))
+      (expression_statement
+        (call_expression
+          function: (generic_function
+            function: (field_expression
+              value: (identifier)
+              field: (field_identifier))
+            type_arguments: (type_arguments
+              (type_identifier)
+              (type_identifier)))
+          arguments: (arguments)))
+      (expression_statement
+        (call_expression
+          function: (scoped_identifier
+            path: (generic_function
+              function: (identifier)
+              type_arguments: (type_arguments
+                (type_identifier)))
+            name: (identifier))
+          arguments: (arguments)))
+      (expression_statement
+        (binary_expression
+          left: (identifier)
+          right: (identifier)))
+      (expression_statement
+        (struct_expression
+          name: (generic_function
+            function: (identifier)
+            type_arguments: (type_arguments
+              (primitive_type)))
+          body: (field_initializer_list
+            (field_initializer
+              field: (field_identifier)
+              value: (integer_literal))))))))
+
+====================
+Members
+====================
+
+fn f() {
+    a.b.c
+    t.0.1
+    x.await
+    p.type
+    ex.spawn(1)
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (expression_statement
+        (field_expression
+          value: (field_expression
+            value: (identifier)
+            field: (field_identifier))
+          field: (field_identifier)))
+      (expression_statement
+        (field_expression
+          value: (field_expression
+            value: (identifier)
+            field: (integer_literal))
+          field: (integer_literal)))
+      (expression_statement
+        (await_expression
+          (identifier)))
+      (expression_statement
+        (field_expression
+          value: (identifier)
+          field: (field_identifier)))
+      (expression_statement
+        (call_expression
+          function: (field_expression
+            value: (identifier)
+            field: (field_identifier))
+          arguments: (arguments
+            (integer_literal)))))))
+
+====================
+Indexing
+====================
+
+fn f() {
+    a[0][i + 1]
+    a[1..n]
+    a[..n]
+    a[..=n]
+    a[n..]
+    a[..]
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (expression_statement
+        (index_expression
+          value: (index_expression
+            value: (identifier)
+            index: (integer_literal))
+          index: (binary_expression
+            left: (identifier)
+            right: (integer_literal))))
+      (expression_statement
+        (index_expression
+          value: (identifier)
+          index: (range_expression
+            (integer_literal)
+            (identifier))))
+      (expression_statement
+        (index_expression
+          value: (identifier)
+          index: (range_expression
+            (identifier))))
+      (expression_statement
+        (index_expression
+          value: (identifier)
+          index: (range_expression
+            (identifier))))
+      (expression_statement
+        (index_expression
+          value: (identifier)
+          index: (range_expression
+            (identifier))))
+      (expression_statement
+        (index_expression
+          value: (identifier)
+          index: (range_expression))))))
+
+====================
+Struct literals
+====================
+
+fn f() {
+    P { x: 1, y: 2 }
+    P { x: 1 y: 2 }
+    P { x, type: 3 }
+    P { }
+    a::P { x: 1 }
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (expression_statement
+        (struct_expression
+          name: (identifier)
+          body: (field_initializer_list
+            (field_initializer
+              field: (field_identifier)
+              value: (integer_literal))
+            (field_initializer
+              field: (field_identifier)
+              value: (integer_literal)))))
+      (expression_statement
+        (struct_expression
+          name: (identifier)
+          body: (field_initializer_list
+            (field_initializer
+              field: (field_identifier)
+              value: (integer_literal))
+            (field_initializer
+              field: (field_identifier)
+              value: (integer_literal)))))
+      (expression_statement
+        (struct_expression
+          name: (identifier)
+          body: (field_initializer_list
+            (shorthand_field_initializer
+              (identifier))
+            (field_initializer
+              field: (field_identifier)
+              value: (integer_literal)))))
+      (expression_statement
+        (struct_expression
+          name: (identifier)
+          body: (field_initializer_list)))
+      (expression_statement
+        (struct_expression
+          name: (scoped_identifier
+            path: (identifier)
+            name: (identifier))
+          body: (field_initializer_list
+            (field_initializer
+              field: (field_identifier)
+              value: (integer_literal))))))))
+
+======================================
+A name before a brace ends a condition
+======================================
+
+fn f() {
+    if a { b }
+    while a == b { c }
+    match a { b => c }
+    for i in xs { d }
+    if (P { x: 1 }).x { e }
+    if g(P { x: 1 }) { h }
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (expression_statement
+        (if_expression
+          condition: (identifier)
+          consequence: (block
+            (expression_statement
+              (identifier)))))
+      (expression_statement
+        (while_expression
+          condition: (binary_expression
+            left: (identifier)
+            right: (identifier))
+          body: (block
+            (expression_statement
+              (identifier)))))
+      (expression_statement
+        (match_expression
+          value: (identifier)
+          body: (match_block
+            (match_arm
+              pattern: (identifier)
+              value: (identifier)))))
+      (expression_statement
+        (for_expression
+          pattern: (identifier)
+          value: (identifier)
+          body: (block
+            (expression_statement
+              (identifier)))))
+      (expression_statement
+        (if_expression
+          condition: (field_expression
+            value: (parenthesized_expression
+              (struct_expression
+                name: (identifier)
+                body: (field_initializer_list
+                  (field_initializer
+                    field: (field_identifier)
+                    value: (integer_literal)))))
+            field: (field_identifier))
+          consequence: (block
+            (expression_statement
+              (identifier)))))
+      (expression_statement
+        (if_expression
+          condition: (call_expression
+            function: (identifier)
+            arguments: (arguments
+              (struct_expression
+                name: (identifier)
+                body: (field_initializer_list
+                  (field_initializer
+                    field: (field_identifier)
+                    value: (integer_literal))))))
+          consequence: (block
+            (expression_statement
+              (identifier))))))))
+
+====================
+Arrays and tuples
+====================
+
+fn f() {
+    [1, 2, 3,]
+    [0.0; 4 * n]
+    []
+    (a, b)
+    (a)
+    ()
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (expression_statement
+        (array_expression
+          (integer_literal)
+          (integer_literal)
+          (integer_literal)))
+      (expression_statement
+        (array_expression
+          value: (float_literal)
+          length: (binary_expression
+            left: (integer_literal)
+            right: (identifier))))
+      (expression_statement
+        (array_expression))
+      (expression_statement
+        (tuple_expression
+          (identifier)
+          (identifier)))
+      (expression_statement
+        (parenthesized_expression
+          (identifier)))
+      (expression_statement
+        (unit_literal)))))
+
+====================
+Conditionals
+====================
+
+fn f() {
+    if a { 1 } else if b { 2 } else { 3 }
+    if let Some(x) = y { x }
+    while let Some(x) = y { x }
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (expression_statement
+        (if_expression
+          condition: (identifier)
+          consequence: (block
+            (expression_statement
+              (integer_literal)))
+          alternative: (else_clause
+            (if_expression
+              condition: (identifier)
+              consequence: (block
+                (expression_statement
+                  (integer_literal)))
+              alternative: (else_clause
+                (block
+                  (expression_statement
+                    (integer_literal))))))))
+      (expression_statement
+        (if_expression
+          condition: (let_condition
+            pattern: (tuple_struct_pattern
+              type: (identifier)
+              (identifier))
+            value: (identifier))
+          consequence: (block
+            (expression_statement
+              (identifier)))))
+      (expression_statement
+        (while_expression
+          condition: (let_condition
+            pattern: (tuple_struct_pattern
+              type: (identifier)
+              (identifier))
+            value: (identifier))
+          body: (block
+            (expression_statement
+              (identifier))))))))
+
+====================
+Match arms
+====================
+
+fn f() {
+    match x {
+        0 | -1 => a,
+        "s" => b
+        true if c => { d }
+        E::V(y) => y = 1
+        _ => return
+    }
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (expression_statement
+        (match_expression
+          value: (identifier)
+          body: (match_block
+            (match_arm
+              pattern: (or_pattern
+                (literal_pattern
+                  (integer_literal))
+                (literal_pattern
+                  (integer_literal)))
+              value: (identifier))
+            (match_arm
+              pattern: (literal_pattern
+                (string_literal))
+              value: (identifier))
+            (match_arm
+              pattern: (literal_pattern
+                (boolean_literal))
+              guard: (identifier)
+              value: (block
+                (expression_statement
+                  (identifier))))
+            (match_arm
+              pattern: (tuple_struct_pattern
+                type: (scoped_identifier
+                  path: (identifier)
+                  name: (identifier))
+                (identifier))
+              value: (assignment_statement
+                left: (identifier)
+                right: (integer_literal)))
+            (match_arm
+              pattern: (wildcard_pattern)
+              value: (return_expression))))))))
+
+====================
+Closures
+====================
+
+fn f() {
+    let a = |x| x + 1
+    let b = |x: i64, y| -> i64 with Mut { x }
+    let c = || 1
+    map(|x| x, y)
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (let_declaration
+        pattern: (identifier)
+        value: (closure_expression
+          parameters: (closure_parameters
+            (closure_parameter
+              name: (identifier)))
+          body: (binary_expression
+            left: (identifier)
+            right: (integer_literal))))
+      (let_declaration
+        pattern: (identifier)
+        value: (closure_expression
+          parameters: (closure_parameters
+            (closure_parameter
+              name: (identifier)
+              type: (primitive_type))
+            (closure_parameter
+              name: (identifier)))
+          return_type: (primitive_type)
+          effects: (effect_clause
+            (effect
+              name: (identifier)))
+          body: (block
+            (expression_statement
+              (identifier)))))
+      (let_declaration
+        pattern: (identifier)
+        value: (closure_expression
+          parameters: (closure_parameters)
+          body: (integer_literal)))
+      (expression_statement
+        (call_expression
+          function: (identifier)
+          arguments: (arguments
+            (closure_expression
+              parameters: (closure_parameters
+                (closure_parameter
+                  name: (identifier)))
+              body: (identifier))
+            (identifier)))))))
+
+====================
+References
+====================
+
+fn f() {
+    g(&a, &!b)
+    &!a.b
+    &a[0]
+    a & b
+    a && b
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (expression_statement
+        (call_expression
+          function: (identifier)
+          arguments: (arguments
+            (reference_expression
+              value: (identifier))
+            (reference_expression
+              value: (identifier)))))
+      (expression_statement
+        (reference_expression
+          value: (field_expression
+            value: (identifier)
+            field: (field_identifier))))
+      (expression_statement
+        (reference_expression
+          value: (index_expression
+            value: (identifier)
+            index: (integer_literal))))
+      (expression_statement
+        (binary_expression
+          left: (identifier)
+          right: (identifier)))
+      (expression_statement
+        (binary_expression
+          left: (identifier)
+          right: (identifier))))))
+
+====================
+Ranges
+====================
+
+fn f() {
+    for i in 0..n { }
+    for i in 0..=n - 1 { }
+    g(1.., 2)
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (expression_statement
+        (for_expression
+          pattern: (identifier)
+          value: (range_expression
+            (integer_literal)
+            (identifier))
+          body: (block)))
+      (expression_statement
+        (for_expression
+          pattern: (identifier)
+          value: (range_expression
+            (integer_literal)
+            (binary_expression
+              left: (identifier)
+              right: (integer_literal)))
+          body: (block)))
+      (expression_statement
+        (call_expression
+          function: (identifier)
+          arguments: (arguments
+            (range_expression
+              (integer_literal))
+            (integer_literal)))))))
+
+===================================================================
+A struct literal cannot open in the head of if, while, for or match
+===================================================================
+
+struct B { c: i64 }
+
+fn log() with IO { println("body") }
+
+fn main() -> i64 with IO {
+    let a = 1
+    let b = 2
+    let c = 3
+    if a == b { c }
+    { log() }
+    if a == (B { c: 1 }).c { log() }
+    0
+}
+
+---
+
+(source_file
+  (struct_item
+    name: (type_identifier)
+    body: (field_declaration_list
+      (field_declaration
+        name: (field_identifier)
+        type: (primitive_type))))
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    effects: (effect_clause
+      (effect
+        name: (identifier)))
+    body: (block
+      (expression_statement
+        (call_expression
+          function: (identifier)
+          arguments: (arguments
+            (string_literal))))))
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (primitive_type)
+    effects: (effect_clause
+      (effect
+        name: (identifier)))
+    body: (block
+      (let_declaration
+        pattern: (identifier)
+        value: (integer_literal))
+      (let_declaration
+        pattern: (identifier)
+        value: (integer_literal))
+      (let_declaration
+        pattern: (identifier)
+        value: (integer_literal))
+      (expression_statement
+        (if_expression
+          condition: (binary_expression
+            left: (identifier)
+            right: (identifier))
+          consequence: (block
+            (expression_statement
+              (identifier)))))
+      (expression_statement
+        (block
+          (expression_statement
+            (call_expression
+              function: (identifier)
+              arguments: (arguments)))))
+      (expression_statement
+        (if_expression
+          condition: (binary_expression
+            left: (identifier)
+            right: (field_expression
+              value: (parenthesized_expression
+                (struct_expression
+                  name: (identifier)
+                  body: (field_initializer_list
+                    (field_initializer
+                      field: (field_identifier)
+                      value: (integer_literal)))))
+              field: (field_identifier)))
+          consequence: (block
+            (expression_statement
+              (call_expression
+                function: (identifier)
+                arguments: (arguments))))))
+      (expression_statement
+        (integer_literal)))))
+
+====================================================
+A newline after a block-like right operand closes it
+====================================================
+
+fn main() -> i64 {
+    let c = true
+    let total = 10 + if c { 1 } else { 2 }
+        * 3
+    total
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (primitive_type)
+    body: (block
+      (let_declaration
+        pattern: (identifier)
+        value: (boolean_literal))
+      (let_declaration
+        pattern: (identifier)
+        value: (binary_expression
+          left: (binary_expression
+            left: (integer_literal)
+            right: (if_expression
+              condition: (identifier)
+              consequence: (block
+                (expression_statement
+                  (integer_literal)))
+              alternative: (else_clause
+                (block
+                  (expression_statement
+                    (integer_literal))))))
+          right: (integer_literal)))
+      (expression_statement
+        (identifier)))))
+
+===============================================
+Calls and indexes on blocks, closures and casts
+===============================================
+
+fn dbl(x: i64) -> i64 { x * 2 }
+fn tri(x: i64) -> i64 { x * 3 }
+
+fn main() -> i64 {
+    let c = true
+    let ys = [8, 9, 10]
+    let r: i64 = if c { dbl } else { tri }(7)
+    let w = if c { ys } else { ys }[2]
+    let z = { ys }[1]
+    let s: i64 = |x: i64| -> i64 { x + 1 }(5) * 10
+    r + w + z + s
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (primitive_type)))
+    return_type: (primitive_type)
+    body: (block
+      (expression_statement
+        (binary_expression
+          left: (identifier)
+          right: (integer_literal)))))
+  (function_item
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (primitive_type)))
+    return_type: (primitive_type)
+    body: (block
+      (expression_statement
+        (binary_expression
+          left: (identifier)
+          right: (integer_literal)))))
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (primitive_type)
+    body: (block
+      (let_declaration
+        pattern: (identifier)
+        value: (boolean_literal))
+      (let_declaration
+        pattern: (identifier)
+        value: (array_expression
+          (integer_literal)
+          (integer_literal)
+          (integer_literal)))
+      (let_declaration
+        pattern: (identifier)
+        type: (primitive_type)
+        value: (call_expression
+          function: (if_expression
+            condition: (identifier)
+            consequence: (block
+              (expression_statement
+                (identifier)))
+            alternative: (else_clause
+              (block
+                (expression_statement
+                  (identifier)))))
+          arguments: (arguments
+            (integer_literal))))
+      (let_declaration
+        pattern: (identifier)
+        value: (index_expression
+          value: (if_expression
+            condition: (identifier)
+            consequence: (block
+              (expression_statement
+                (identifier)))
+            alternative: (else_clause
+              (block
+                (expression_statement
+                  (identifier)))))
+          index: (integer_literal)))
+      (let_declaration
+        pattern: (identifier)
+        value: (index_expression
+          value: (block
+            (expression_statement
+              (identifier)))
+          index: (integer_literal)))
+      (let_declaration
+        pattern: (identifier)
+        type: (primitive_type)
+        value: (binary_expression
+          left: (call_expression
+            function: (closure_expression
+              parameters: (closure_parameters
+                (closure_parameter
+                  name: (identifier)
+                  type: (primitive_type)))
+              return_type: (primitive_type)
+              body: (block
+                (expression_statement
+                  (binary_expression
+                    left: (identifier)
+                    right: (integer_literal)))))
+            arguments: (arguments
+              (integer_literal)))
+          right: (integer_literal)))
+      (expression_statement
+        (binary_expression
+          left: (binary_expression
+            left: (binary_expression
+              left: (identifier)
+              right: (identifier))
+            right: (identifier))
+          right: (identifier))))))
+
+===================================
+Short-circuit into return and break
+===================================
+
+fn g(c: bool) -> i64 {
+    c || return 5
+    6
+}
+
+fn main() -> i64 {
+    var i = 0
+    while true {
+        i = i + 1
+        i > 3 && break
+    }
+    g(false) + i
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (primitive_type)))
+    return_type: (primitive_type)
+    body: (block
+      (expression_statement
+        (binary_expression
+          left: (identifier)
+          right: (return_expression
+            (integer_literal))))
+      (expression_statement
+        (integer_literal))))
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (primitive_type)
+    body: (block
+      (var_declaration
+        name: (identifier)
+        value: (integer_literal))
+      (expression_statement
+        (while_expression
+          condition: (boolean_literal)
+          body: (block
+            (assignment_statement
+              left: (identifier)
+              right: (binary_expression
+                left: (identifier)
+                right: (integer_literal)))
+            (expression_statement
+              (binary_expression
+                left: (binary_expression
+                  left: (identifier)
+                  right: (integer_literal))
+                right: (break_expression))))))
+      (expression_statement
+        (binary_expression
+          left: (call_expression
+            function: (identifier)
+            arguments: (arguments
+              (boolean_literal)))
+          right: (identifier))))))
