@@ -189,7 +189,18 @@ fn status_name(status: &RunStatus) -> &'static str {
 /// registered worktree, so a stray path is a harmless no-op.
 pub fn discard_worktree(repo_root: &Path, worktree_path: &Path, branch: &str) {
     {
-        let _registry = worktree::RegistryLock::acquire(repo_root);
+        // Unsynchronized, this could break another lane's `worktree add`.
+        // Leave the throwaway worktree behind instead.
+        let _registry = match worktree::RegistryLock::acquire(repo_root) {
+            Ok(lock) => lock,
+            Err(error) => {
+                eprintln!(
+                    "warning: worktree {} not removed: {error:#}",
+                    worktree_path.display()
+                );
+                return;
+            }
+        };
         let _ = Command::new("git")
             .arg("-C")
             .arg(repo_root)

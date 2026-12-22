@@ -25,9 +25,8 @@ impl RegistryLock {
     pub(crate) fn acquire(repo_root: &Path) -> Result<Self> {
         let common = git(repo_root, &["rev-parse", "--git-common-dir"])?;
         // Relative to `repo_root` unless Git printed an absolute path.
-        let path = repo_root
-            .join(common.trim_end_matches(['\r', '\n']))
-            .join("leio-harness-worktrees.lock");
+        let common = repo_root.join(common.trim_end_matches(['\r', '\n']));
+        let path = common.join("leio-harness-worktrees.lock");
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -35,6 +34,15 @@ impl RegistryLock {
             .write(true)
             .open(&path)
             .with_context(|| format!("open {}", path.display()))?;
+        // Whoever may write the Git directory must be able to open the lock,
+        // whatever the umask of the user who created it. Only the owner can
+        // change the mode, so a failure here is expected for everyone else.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&common)?.permissions().mode() & 0o666;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
+        }
         FileExt::lock_exclusive(&file).context("lock worktree registry")?;
         Ok(Self(file))
     }
@@ -147,6 +155,9 @@ pub fn retire(
     let worktree_root = normalize_absolute(worktree_root)?;
     let worktree_path = normalize_absolute(worktree_path)?;
     assert_within(&worktree_path, &worktree_root)?;
+    // Before the dirty check: an edit made while waiting for the lock must
+    // still stop the forced removal below.
+    let _registry = RegistryLock::acquire(&repo_root)?;
     let status = git(
         &worktree_path,
         &["status", "--porcelain=v1", "--untracked-files=all"],
@@ -157,7 +168,6 @@ pub fn retire(
     let worktree_string = worktree_path.to_string_lossy().into_owned();
     // `.leio-code/` is untracked tool cache: `worktree remove` still refuses
     // without --force even when our dirty check ignores it.
-    let _registry = RegistryLock::acquire(&repo_root)?;
     git(
         &repo_root,
         &["worktree", "remove", "--force", &worktree_string],
@@ -281,6 +291,49 @@ mod tests {
         assert!(!is_tool_cache_entry("?? .claude/"));
         assert!(!is_tool_cache_entry("?? .claude/settings.json"));
         assert!(!is_tool_cache_entry("?? .claude-worktrees/"));
+    }
+
+    fn committed_repo(root: &Path) -> PathBuf {
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-qb", "main"]).unwrap();
+        git(&repo, &["config", "user.email", "t@t"]).unwrap();
+        git(&repo, &["config", "user.name", "t"]).unwrap();
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]).unwrap();
+        repo
+    }
+
+    #[test]
+    fn edit_made_while_waiting_for_the_registry_stops_retirement() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = committed_repo(root.path());
+        let worktrees = root.path().join("worktrees");
+        std::fs::create_dir(&worktrees).unwrap();
+        let lane = worktrees.join("lane");
+        create(&repo, &worktrees, &lane, "agents/lane", None).unwrap();
+        let held = RegistryLock::acquire(&repo).unwrap();
+        let retiring = {
+            let (repo, worktrees, lane) = (repo.clone(), worktrees.clone(), lane.clone());
+            std::thread::spawn(move || retire(&repo, &worktrees, &lane))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::fs::write(lane.join("late.txt"), "work").unwrap();
+        drop(held);
+        assert!(retiring.join().unwrap().is_err());
+        assert!(lane.join("late.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registry_lock_is_as_shared_as_the_git_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let repo = committed_repo(root.path());
+        let common = repo.join(".git");
+        std::fs::set_permissions(&common, std::fs::Permissions::from_mode(0o770)).unwrap();
+        drop(RegistryLock::acquire(&repo).unwrap());
+        let lock = std::fs::metadata(common.join("leio-harness-worktrees.lock")).unwrap();
+        assert_eq!(lock.permissions().mode() & 0o777, 0o660);
     }
 
     #[test]
