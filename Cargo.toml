@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/leio-harness", "crates/leio-knowledge-core"]
+members = [".", "crates/leio-harness", "crates/leio-knowledge-core", "crates/tree-sitter-sounio"]
 resolver = "2"
 exclude = ["tools/leio-self-doctors"]
 
@@ -37,6 +37,7 @@ pkg-url = "https://github.com/josaum/leio-code/releases/download/leio-code-plugi
 # that ship an ontology without a repo (container images, brain substrates)
 # share one mechanism instead of re-implementing it.
 leio-knowledge-core = { path = "crates/leio-knowledge-core", version = "2.7.3" }
+tree-sitter-sounio = { path = "crates/tree-sitter-sounio", version = "0.1.0" }
 anyhow = "1"
 aho-corasick = "=1.1.4"
 tempfile = "3"
@@ -93,6 +94,12 @@ split-debuginfo = "unpacked"
 codegen-units = 256
 
 [profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+# The line above skips workspace members, but a generated parser is a dependency
+# in all but location.
+[profile.dev.package.tree-sitter-sounio]
 opt-level = 2
 debug = false
 

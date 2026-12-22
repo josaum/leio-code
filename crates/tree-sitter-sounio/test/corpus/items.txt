@@ -1,0 +1,444 @@
+====================
+Functions
+====================
+
+fn f() { }
+pub fn g(a: i64, b: &!T,) -> i64 { a }
+pub(crate) const fn h<T: A + B, const N: i64>(x: [T; N]) -> T { x }
+kernel fn k() { }
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block))
+  (function_item
+    (visibility_modifier)
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (primitive_type))
+      (parameter
+        name: (identifier)
+        type: (reference_type
+          type: (type_identifier))))
+    return_type: (primitive_type)
+    body: (block
+      (expression_statement
+        (identifier))))
+  (function_item
+    (visibility_modifier
+      scope: (identifier))
+    (item_modifiers)
+    name: (identifier)
+    type_parameters: (type_parameters
+      (type_parameter
+        name: (type_identifier)
+        bounds: (type_identifier)
+        bounds: (type_identifier))
+      (type_parameter
+        name: (type_identifier)
+        bounds: (primitive_type)))
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (array_type
+          element: (type_identifier)
+          length: (identifier))))
+    return_type: (type_identifier)
+    body: (block
+      (expression_statement
+        (identifier))))
+  (function_item
+    (item_modifiers)
+    name: (identifier)
+    parameters: (parameters)
+    body: (block)))
+
+====================
+Structs
+====================
+
+struct A { }
+pub linear struct B<T> {
+    pub x: T,
+    y: i64
+    type: i64
+}
+
+---
+
+(source_file
+  (struct_item
+    name: (type_identifier)
+    body: (field_declaration_list))
+  (struct_item
+    (visibility_modifier)
+    (item_modifiers)
+    name: (type_identifier)
+    type_parameters: (type_parameters
+      (type_parameter
+        name: (type_identifier)))
+    body: (field_declaration_list
+      (field_declaration
+        (visibility_modifier)
+        name: (field_identifier)
+        type: (type_identifier))
+      (field_declaration
+        name: (field_identifier)
+        type: (primitive_type))
+      (field_declaration
+        name: (field_identifier)
+        type: (primitive_type)))))
+
+====================
+Enums
+====================
+
+enum E { A, B(i64, T), C { x: i64 } D }
+
+---
+
+(source_file
+  (enum_item
+    name: (type_identifier)
+    body: (enum_variant_list
+      (enum_variant
+        name: (identifier))
+      (enum_variant
+        name: (identifier)
+        body: (ordered_field_declaration_list
+          (primitive_type)
+          (type_identifier)))
+      (enum_variant
+        name: (identifier)
+        body: (field_declaration_list
+          (field_declaration
+            name: (field_identifier)
+            type: (primitive_type))))
+      (enum_variant
+        name: (identifier)))))
+
+====================
+Implementations
+====================
+
+impl P {
+    fn new(x: i64) -> P { P { x } }
+    pub fn get(self: &P) -> i64 { 1 }
+}
+impl Show for V<T> {
+    fn show(self) { }
+}
+
+---
+
+(source_file
+  (impl_item
+    type: (type_identifier)
+    body: (declaration_list
+      (function_item
+        name: (identifier)
+        parameters: (parameters
+          (parameter
+            name: (identifier)
+            type: (primitive_type)))
+        return_type: (type_identifier)
+        body: (block
+          (expression_statement
+            (struct_expression
+              name: (identifier)
+              body: (field_initializer_list
+                (shorthand_field_initializer
+                  (identifier)))))))
+      (function_item
+        (visibility_modifier)
+        name: (identifier)
+        parameters: (parameters
+          (self_parameter
+            (self)
+            type: (reference_type
+              type: (type_identifier))))
+        return_type: (primitive_type)
+        body: (block
+          (expression_statement
+            (integer_literal))))))
+  (impl_item
+    trait: (type_identifier)
+    type: (generic_type
+      type: (type_identifier)
+      type_arguments: (type_arguments
+        (type_identifier)))
+    body: (declaration_list
+      (function_item
+        name: (identifier)
+        parameters: (parameters
+          (self_parameter
+            (self)))
+        body: (block)))))
+
+====================
+Traits
+====================
+
+pub trait Show {
+    fn show(self: &Self) -> i64
+    fn twice(self: &Self) -> i64 { 2 }
+}
+
+---
+
+(source_file
+  (trait_item
+    (visibility_modifier)
+    name: (type_identifier)
+    body: (declaration_list
+      (function_signature_item
+        name: (identifier)
+        parameters: (parameters
+          (self_parameter
+            (self)
+            type: (reference_type
+              type: (self_type))))
+        return_type: (primitive_type))
+      (function_item
+        name: (identifier)
+        parameters: (parameters
+          (self_parameter
+            (self)
+            type: (reference_type
+              type: (self_type))))
+        return_type: (primitive_type)
+        body: (block
+          (expression_statement
+            (integer_literal)))))))
+
+====================
+Imports
+====================
+
+use a
+use a::b::c
+use a::b::{c, d}
+use a::*
+import a::b
+pub use a::b
+use super::a
+use ontology::core
+
+---
+
+(source_file
+  (use_declaration
+    argument: (identifier))
+  (use_declaration
+    argument: (scoped_identifier
+      path: (scoped_identifier
+        path: (identifier)
+        name: (identifier))
+      name: (identifier)))
+  (use_declaration
+    argument: (scoped_use_list
+      path: (scoped_identifier
+        path: (identifier)
+        name: (identifier))
+      list: (use_list
+        (identifier)
+        (identifier))))
+  (use_declaration
+    argument: (use_wildcard
+      path: (identifier)))
+  (use_declaration
+    argument: (scoped_identifier
+      path: (identifier)
+      name: (identifier)))
+  (use_declaration
+    (visibility_modifier)
+    argument: (scoped_identifier
+      path: (identifier)
+      name: (identifier)))
+  (use_declaration
+    argument: (scoped_identifier
+      path: (identifier)
+      name: (identifier)))
+  (use_declaration
+    argument: (scoped_identifier
+      path: (identifier)
+      name: (identifier))))
+
+=====================
+Modules and constants
+=====================
+
+module a::b
+const N: i64 = 4
+pub const M = 1.0
+let G: i64 = 2;
+var H: [i64; 4]
+
+---
+
+(source_file
+  (module_declaration
+    name: (scoped_identifier
+      path: (identifier)
+      name: (identifier)))
+  (const_item
+    name: (identifier)
+    type: (primitive_type)
+    value: (integer_literal))
+  (const_item
+    (visibility_modifier)
+    name: (identifier)
+    value: (float_literal))
+  (let_item
+    name: (identifier)
+    type: (primitive_type)
+    value: (integer_literal))
+  (var_item
+    name: (identifier)
+    type: (array_type
+      element: (primitive_type)
+      length: (integer_literal))))
+
+====================
+Foreign functions
+====================
+
+extern "C" fn puts(s: *const i8) -> i32
+extern "C" {
+    fn a();
+    fn b(x: i64) -> i64
+}
+export "C" fn c() { }
+
+---
+
+(source_file
+  (extern_item
+    abi: (string_literal)
+    (function_signature_item
+      name: (identifier)
+      parameters: (parameters
+        (parameter
+          name: (identifier)
+          type: (pointer_type
+            type: (primitive_type))))
+      return_type: (primitive_type)))
+  (extern_item
+    abi: (string_literal)
+    body: (declaration_list
+      (function_signature_item
+        name: (identifier)
+        parameters: (parameters))
+      (function_signature_item
+        name: (identifier)
+        parameters: (parameters
+          (parameter
+            name: (identifier)
+            type: (primitive_type)))
+        return_type: (primitive_type))))
+  (export_item
+    abi: (string_literal)
+    (function_item
+      name: (identifier)
+      parameters: (parameters)
+      body: (block))))
+
+====================
+Units and sessions
+====================
+
+unit m
+pub unit N = kg * m / s^2
+unit nm = 1e-9 * m
+unit J = W / (1e-9 * m)
+session Ping {
+    send i64,
+    recv bool,
+    close
+}
+
+---
+
+(source_file
+  (unit_item
+    name: (type_identifier))
+  (unit_item
+    (visibility_modifier)
+    name: (type_identifier)
+    value: (unit_expression
+      (type_identifier)
+      (type_identifier)
+      (unit_power
+        (type_identifier)
+        (integer_literal))))
+  (unit_item
+    name: (type_identifier)
+    value: (unit_expression
+      (float_literal)
+      (type_identifier)))
+  (unit_item
+    name: (type_identifier)
+    value: (unit_expression
+      (type_identifier)
+      (unit_group
+        (float_literal)
+        (type_identifier))))
+  (session_item
+    name: (type_identifier)
+    (session_step
+      type: (primitive_type))
+    (session_step
+      type: (primitive_type))
+    (session_step)))
+
+==============================
+Constants named like modifiers
+==============================
+
+const kernel: i64 = 1
+const linear: i64 = 2
+const affine: i64 = 3
+
+fn after() -> i64 { kernel + linear + affine }
+
+const fn fixed() -> i64 { 4 }
+
+---
+
+(source_file
+  (const_item
+    name: (identifier)
+    type: (primitive_type)
+    value: (integer_literal))
+  (const_item
+    name: (identifier)
+    type: (primitive_type)
+    value: (integer_literal))
+  (const_item
+    name: (identifier)
+    type: (primitive_type)
+    value: (integer_literal))
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (primitive_type)
+    body: (block
+      (expression_statement
+        (binary_expression
+          left: (binary_expression
+            left: (identifier)
+            right: (identifier))
+          right: (identifier)))))
+  (function_item
+    (item_modifiers)
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (primitive_type)
+    body: (block
+      (expression_statement
+        (integer_literal)))))

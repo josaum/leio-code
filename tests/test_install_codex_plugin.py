@@ -196,6 +196,7 @@ class InstallCodexPluginTests(unittest.TestCase):
         self.assertIn("docs", install_codex_plugin.INCLUDED_PATHS)
         self.assertIn("hooks", install_codex_plugin.INCLUDED_PATHS)
         self.assertIn("crates/leio-knowledge-core", install_codex_plugin.INCLUDED_PATHS)
+        self.assertIn("crates/tree-sitter-sounio", install_codex_plugin.INCLUDED_PATHS)
 
 
 if __name__ == "__main__":

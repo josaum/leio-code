@@ -1,0 +1,311 @@
+====================
+Effect clauses
+====================
+
+fn f() with IO, Mut { }
+fn g() -> i64 with Confidence(95) { 1 }
+fn h() -> i64 { 1 } with Mut
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    effects: (effect_clause
+      (effect
+        name: (identifier))
+      (effect
+        name: (identifier)))
+    body: (block))
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (primitive_type)
+    effects: (effect_clause
+      (effect
+        name: (identifier)
+        payload: (integer_literal)))
+    body: (block
+      (expression_statement
+        (integer_literal))))
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (primitive_type)
+    body: (block
+      (expression_statement
+        (integer_literal)))
+    effects: (effect_clause
+      (effect
+        name: (identifier)))))
+
+=====================================================
+A comma before a labelled name leaves the effect list
+=====================================================
+
+fn f(g: fn(i64) -> i64 with IO, Mut, x: i64) { }
+struct S {
+    g: fn(i64) with IO,
+    x: i64
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (function_type
+          parameters: (parameters
+            (primitive_type))
+          return_type: (primitive_type)
+          effects: (effect_clause
+            (effect
+              name: (identifier))
+            (effect
+              name: (identifier)))))
+      (parameter
+        name: (identifier)
+        type: (primitive_type)))
+    body: (block))
+  (struct_item
+    name: (type_identifier)
+    body: (field_declaration_list
+      (field_declaration
+        name: (field_identifier)
+        type: (function_type
+          parameters: (parameters
+            (primitive_type))
+          effects: (effect_clause
+            (effect
+              name: (identifier)))))
+      (field_declaration
+        name: (field_identifier)
+        type: (primitive_type)))))
+
+====================
+An empty effect row
+====================
+
+type F = fn(i64) -> i64 with ()
+
+---
+
+(source_file
+  (type_item
+    name: (type_identifier)
+    type: (function_type
+      parameters: (parameters
+        (primitive_type))
+      return_type: (primitive_type)
+      effects: (effect_clause))))
+
+====================
+Effect declarations
+====================
+
+effect State {
+    fn get() -> i64
+    fn put(x: i64);
+}
+
+---
+
+(source_file
+  (effect_item
+    name: (type_identifier)
+    body: (declaration_list
+      (function_signature_item
+        name: (identifier)
+        parameters: (parameters)
+        return_type: (primitive_type))
+      (function_signature_item
+        name: (identifier)
+        parameters: (parameters
+          (parameter
+            name: (identifier)
+            type: (primitive_type)))))))
+
+====================
+Handlers
+====================
+
+fn f() {
+    handle<State> {
+        perform State.get()
+    } with {
+        on get() -> resume(1)
+        on put(x) -> { resume(x) };
+        return(x) -> x
+    }
+    let handle = 1
+    handle + 1
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (expression_statement
+        (handle_expression
+          effect: (type_identifier)
+          body: (block
+            (expression_statement
+              (perform_expression
+                operation: (call_expression
+                  function: (field_expression
+                    value: (identifier)
+                    field: (field_identifier))
+                  arguments: (arguments)))))
+          handlers: (handler_list
+            (handler_clause
+              operation: (identifier)
+              parameters: (handler_parameters)
+              body: (resume_expression
+                (arguments
+                  (integer_literal))))
+            (handler_clause
+              operation: (identifier)
+              parameters: (handler_parameters
+                (closure_parameter
+                  name: (identifier)))
+              body: (block
+                (expression_statement
+                  (resume_expression
+                    (arguments
+                      (identifier))))))
+            (handler_return_clause
+              parameters: (handler_parameters
+                (closure_parameter
+                  name: (identifier)))
+              body: (identifier)))))
+      (let_declaration
+        pattern: (identifier)
+        value: (integer_literal))
+      (expression_statement
+        (binary_expression
+          left: (identifier)
+          right: (integer_literal))))))
+
+====================
+Asynchronous blocks
+====================
+
+async fn f() {
+    let a = async { 1 }
+    let b = spawn { 2 }
+    a.await + b.await
+}
+
+---
+
+(source_file
+  (function_item
+    (item_modifiers)
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (let_declaration
+        pattern: (identifier)
+        value: (async_block
+          (block
+            (expression_statement
+              (integer_literal)))))
+      (let_declaration
+        pattern: (identifier)
+        value: (spawn_block
+          (block
+            (expression_statement
+              (integer_literal)))))
+      (expression_statement
+        (binary_expression
+          left: (await_expression
+            (identifier))
+          right: (await_expression
+            (identifier)))))))
+
+================================
+Perform ends after the arguments
+================================
+
+struct Pt { x: i64, y: i64 }
+
+effect Src {
+    fn get(a: i64) -> Pt
+}
+
+fn use_it() -> i64 with Src {
+    perform Src.get(4).y
+}
+
+---
+
+(source_file
+  (struct_item
+    name: (type_identifier)
+    body: (field_declaration_list
+      (field_declaration
+        name: (field_identifier)
+        type: (primitive_type))
+      (field_declaration
+        name: (field_identifier)
+        type: (primitive_type))))
+  (effect_item
+    name: (type_identifier)
+    body: (declaration_list
+      (function_signature_item
+        name: (identifier)
+        parameters: (parameters
+          (parameter
+            name: (identifier)
+            type: (primitive_type)))
+        return_type: (type_identifier))))
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (primitive_type)
+    effects: (effect_clause
+      (effect
+        name: (identifier)))
+    body: (block
+      (expression_statement
+        (field_expression
+          value: (perform_expression
+            operation: (call_expression
+              function: (field_expression
+                value: (identifier)
+                field: (field_identifier))
+              arguments: (arguments
+                (integer_literal))))
+          field: (field_identifier))))))
+
+====================
+Effect payloads
+====================
+
+fn sample() -> f64 with Prob(0.5), Div {
+    1.0
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (primitive_type)
+    effects: (effect_clause
+      (effect
+        name: (identifier)
+        payload: (float_literal))
+      (effect
+        name: (identifier)))
+    body: (block
+      (expression_statement
+        (float_literal)))))

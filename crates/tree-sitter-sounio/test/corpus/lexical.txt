@@ -1,0 +1,198 @@
+====================
+Integers
+====================
+
+fn f() { [1, 1_000, 0xFF_u8, 0xFFu8, 0b10, 0o7_55, 5u8] }
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (expression_statement
+        (array_expression
+          (integer_literal)
+          (integer_literal)
+          (integer_literal)
+          (integer_literal)
+          (integer_literal)
+          (integer_literal)
+          (integer_literal))))))
+
+====================
+Floats
+====================
+
+fn f() { [1.0, 1_0e1_0, 2.5e-3f64, 1f64, 0x1.8p1] }
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (expression_statement
+        (array_expression
+          (float_literal)
+          (float_literal)
+          (float_literal)
+          (float_literal)
+          (float_literal))))))
+
+====================
+Quantities
+====================
+
+fn f() {
+    10.0<m>
+    500.0_mg
+    a < b
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (expression_statement
+        (quantity_literal))
+      (expression_statement
+        (quantity_literal))
+      (expression_statement
+        (binary_expression
+          left: (identifier)
+          right: (identifier))))))
+
+====================
+Strings
+====================
+
+fn f() {
+    "a // not a comment /* nor this"
+    "escaped \" quote"
+    "two
+lines"
+    'x'
+    '\n'
+    '\''
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (expression_statement
+        (string_literal))
+      (expression_statement
+        (string_literal))
+      (expression_statement
+        (string_literal))
+      (expression_statement
+        (char_literal))
+      (expression_statement
+        (char_literal))
+      (expression_statement
+        (char_literal)))))
+
+====================
+Comments
+====================
+
+//! module
+/// item
+fn f() { /* a /* nested */ comment */ 1 }
+/**/
+
+---
+
+(source_file
+  (line_comment)
+  (line_comment)
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (block_comment)
+      (expression_statement
+        (integer_literal))))
+  (block_comment))
+
+========================
+Mathematical identifiers
+========================
+
+fn f() { let ∂x = ∇ + ε + ∞ }
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (let_declaration
+        pattern: (identifier)
+        value: (binary_expression
+          left: (binary_expression
+            left: (identifier)
+            right: (identifier))
+          right: (identifier))))))
+
+====================
+Keywords as names
+====================
+
+fn loop(type: i64, handle: i64, in: i64) -> i64 {
+    let module = handle
+    let var = 1
+    let kernel = linear + var
+    p.match = q::export
+    var fn = 2
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        name: (identifier)
+        type: (primitive_type))
+      (parameter
+        name: (identifier)
+        type: (primitive_type))
+      (parameter
+        name: (identifier)
+        type: (primitive_type)))
+    return_type: (primitive_type)
+    body: (block
+      (let_declaration
+        pattern: (identifier)
+        value: (identifier))
+      (let_declaration
+        pattern: (identifier)
+        value: (integer_literal))
+      (let_declaration
+        pattern: (identifier)
+        value: (binary_expression
+          left: (identifier)
+          right: (identifier)))
+      (assignment_statement
+        left: (field_expression
+          value: (identifier)
+          field: (field_identifier))
+        right: (scoped_identifier
+          path: (identifier)
+          name: (identifier)))
+      (var_declaration
+        name: (identifier)
+        value: (integer_literal)))))

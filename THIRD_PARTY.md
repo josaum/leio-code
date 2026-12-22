@@ -7,6 +7,10 @@ Dependencies are not relicensed by this project.
   manifests and license files provide the corresponding terms and attribution.
 - `mcp/package-lock.json` and `apps-sdk/package-lock.json` record Node dependency
   versions. Their package license files remain with installed dependencies.
+- `crates/tree-sitter-sounio/src/{parser.c,tree_sitter/}` is output of the
+  tree-sitter CLI, whose parser template and headers are MIT-licensed
+  (Copyright (c) 2018 Max Brunsfeld). The grammar it was generated from is
+  original.
 - `vendor/manifest.json` currently records no vendored crates.
 - Optional external wheels and services are separate distributions. Consult
   their own notices before redistribution; the core stdio installation does

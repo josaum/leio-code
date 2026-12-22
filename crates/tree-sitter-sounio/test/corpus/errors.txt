@@ -1,0 +1,40 @@
+=================================
+A reserved word is not a variable
+:error
+=================================
+
+fn f() { let x = a + struct }
+
+---
+
+
+===============================
+An unclosed comment is an error
+:error
+===============================
+
+fn f() { 1 /* never closed }
+
+---
+
+
+===============================
+A mutable reference is spelt &!
+:error
+===============================
+
+fn f(x: &mut i64) { }
+
+---
+
+
+=======================
+Attributes do not exist
+:error
+=======================
+
+#[test]
+fn f() { }
+
+---
+

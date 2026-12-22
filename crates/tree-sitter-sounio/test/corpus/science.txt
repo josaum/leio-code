@@ -1,0 +1,390 @@
+====================
+Algebras
+====================
+
+algebra Octonion over f64 {
+    mul: alternative, nonassociative
+    reassociate: fano_selective
+}
+
+---
+
+(source_file
+  (algebra_item
+    name: (type_identifier)
+    field: (primitive_type)
+    (algebra_property
+      name: (identifier)
+      value: (identifier)
+      value: (identifier))
+    (algebra_property
+      name: (identifier)
+      value: (identifier))))
+
+====================
+Ontologies
+====================
+
+ontology Bio {
+    class Cell subclass_of Thing {
+        property mass: f64
+    }
+    role part_of domain Cell range Organ transitive
+    disjoint Cell, Organ
+    SubClassOf(Cell ObjectSomeValuesFrom(part_of Organ))
+}
+
+---
+
+(source_file
+  (ontology_item
+    name: (type_identifier)
+    body: (ontology_body
+      (ontology_class
+        name: (type_identifier)
+        superclass: (type_identifier)
+        (ontology_property
+          name: (identifier)
+          type: (primitive_type)))
+      (ontology_role
+        name: (identifier)
+        domain: (type_identifier)
+        range: (type_identifier))
+      (ontology_disjoint
+        (type_identifier)
+        (type_identifier))
+      (ontology_axiom
+        name: (identifier)
+        (identifier)
+        (ontology_axiom
+          name: (identifier)
+          (identifier)
+          (identifier))))))
+
+====================
+Policies
+====================
+
+transition_policy P for T level Clinical {
+    require confidence >= 0.95;
+    objective maximize utility
+}
+
+---
+
+(source_file
+  (policy_item
+    name: (identifier)
+    type: (type_identifier)
+    (policy_attribute
+      (identifier))
+    body: (policy_body
+      (policy_requirement
+        name: (identifier)
+        value: (float_literal))
+      (policy_objective
+        (identifier)))))
+
+====================
+Transition protocols
+====================
+
+transition_protocol X for T under P {
+    step one { value: f(1) }
+}
+
+---
+
+(source_file
+  (transition_protocol_item
+    name: (identifier)
+    type: (type_identifier)
+    policy: (identifier)
+    (transition_step
+      name: (identifier)
+      (policy_value
+        value: (call_expression
+          function: (identifier)
+          arguments: (arguments
+            (integer_literal)))))))
+
+====================
+Causal graphs
+====================
+
+causal graph G {
+    X -> Y
+    X <-> Z
+}
+
+---
+
+(source_file
+  (causal_graph_item
+    name: (identifier)
+    (causal_edge
+      from: (identifier)
+      to: (identifier))
+    (causal_edge
+      from: (identifier)
+      to: (identifier))))
+
+==============================
+Claims, validations and audits
+==============================
+
+claim C {
+    kind = theorem
+}
+validation V for T {
+    anything goes: 1 + 2
+}
+audit A for T {
+    data { source: registry }
+}
+
+---
+
+(source_file
+  (claim_item
+    name: (identifier)
+    (claim_field
+      name: (identifier)
+      value: (identifier)))
+  (validation_item
+    name: (identifier)
+    type: (type_identifier)
+    (opaque_body))
+  (audit_item
+    name: (identifier)
+    type: (type_identifier)
+    (audit_section
+      name: (identifier)
+      (setting
+        name: (identifier)
+        value: (identifier)))))
+
+====================
+Reactions
+====================
+
+reaction R {
+    2 H2 + O2 -> 2 H2O
+}
+
+---
+
+(source_file
+  (reaction_item
+    name: (identifier)
+    body: (opaque_body)))
+
+======================
+Contests and decisions
+======================
+
+fn f() {
+    contest [M1, M2] on x
+    contest(a, b)
+    decide k for Efficacy as Primary within [0.8, 1.25] under guarded(w)
+    decide(k)
+}
+
+---
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (expression_statement
+        (contest_expression
+          models: (identifier)
+          models: (identifier)
+          value: (identifier)))
+      (expression_statement
+        (call_expression
+          function: (identifier)
+          arguments: (arguments
+            (identifier)
+            (identifier))))
+      (expression_statement
+        (decide_expression
+          value: (identifier)
+          population: (identifier)
+          role: (identifier)
+          lower: (float_literal)
+          upper: (float_literal)
+          guard: (identifier)))
+      (expression_statement
+        (call_expression
+          function: (identifier)
+          arguments: (arguments
+            (identifier)))))))
+
+======================
+Commas between entries
+======================
+
+effect Store {
+    fn get() -> i64,
+    fn put(v: i64) -> i64,
+}
+
+ontology Clinic {
+    class Patient,
+    class Drug subclass_of Patient {
+        property dose: f64,
+        property rate: f64 where rate > 0.0,
+    },
+    role takes domain Patient range Drug,
+    disjoint Patient, Drug,
+}
+
+study Trial {
+    title: "x",
+    design: rct,
+    participants { sample_size: 100, power: 0.8 },
+    outcomes { primary: bp, secondary: hr, rr },
+    analysis {
+        hypothesis H1 { outcome: bp, direction: less, effect_size: 0.3 },
+        alpha: 0.05,
+        correction: bonferroni,
+    }
+    fn t(x: i64) -> i64 { x }
+}
+
+---
+
+(source_file
+  (effect_item
+    name: (type_identifier)
+    body: (declaration_list
+      (function_signature_item
+        name: (identifier)
+        parameters: (parameters)
+        return_type: (primitive_type))
+      (function_signature_item
+        name: (identifier)
+        parameters: (parameters
+          (parameter
+            name: (identifier)
+            type: (primitive_type)))
+        return_type: (primitive_type))))
+  (ontology_item
+    name: (type_identifier)
+    body: (ontology_body
+      (ontology_class
+        name: (type_identifier))
+      (ontology_class
+        name: (type_identifier)
+        superclass: (type_identifier)
+        (ontology_property
+          name: (identifier)
+          type: (primitive_type))
+        (ontology_property
+          name: (identifier)
+          type: (primitive_type)
+          (knowledge_constraint
+            name: (identifier)
+            value: (float_literal))))
+      (ontology_role
+        name: (identifier)
+        domain: (type_identifier)
+        range: (type_identifier))
+      (ontology_disjoint
+        (type_identifier)
+        (type_identifier))))
+  (study_item
+    name: (identifier)
+    body: (study_body
+      (setting
+        name: (identifier)
+        value: (string_literal))
+      (setting
+        name: (identifier)
+        value: (identifier))
+      (study_section
+        name: (identifier)
+        body: (study_body
+          (setting
+            name: (identifier)
+            value: (integer_literal))
+          (setting
+            name: (identifier)
+            value: (float_literal))))
+      (study_section
+        name: (identifier)
+        body: (study_body
+          (setting
+            name: (identifier)
+            value: (identifier))
+          (setting
+            name: (identifier)
+            value: (identifier)
+            value: (identifier))))
+      (study_section
+        name: (identifier)
+        body: (study_body
+          (study_hypothesis
+            name: (identifier)
+            (setting
+              name: (identifier)
+              value: (identifier))
+            (setting
+              name: (identifier)
+              value: (identifier))
+            (setting
+              name: (identifier)
+              value: (float_literal)))
+          (setting
+            name: (identifier)
+            value: (float_literal))
+          (setting
+            name: (identifier)
+            value: (identifier))))
+      (function_item
+        name: (identifier)
+        parameters: (parameters
+          (parameter
+            name: (identifier)
+            type: (primitive_type)))
+        return_type: (primitive_type)
+        body: (block
+          (expression_statement
+            (identifier)))))))
+
+====================================================
+Braces inside strings and comments of an opaque body
+====================================================
+
+struct Dose { mg: f64 }
+
+validation dose_check for Dose {
+    message: "use { and } freely" // even a } here
+    limit: 1 / 2
+}
+
+fn after() -> i64 { 1 }
+
+---
+
+(source_file
+  (struct_item
+    name: (type_identifier)
+    body: (field_declaration_list
+      (field_declaration
+        name: (field_identifier)
+        type: (primitive_type))))
+  (validation_item
+    name: (identifier)
+    type: (type_identifier)
+    (opaque_body
+      (line_comment)))
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    return_type: (primitive_type)
+    body: (block
+      (expression_statement
+        (integer_literal)))))
