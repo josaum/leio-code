@@ -300,6 +300,16 @@ test("guide status capabilities index context find explain graph", async (t) => 
     assert.equal(context.isError, false);
     assert.equal(context.structuredContent.ok, true);
     assert.equal(context.structuredContent.tool_family, "context");
+    assert.equal(context.structuredContent.envelope.entities[0].read_plan, undefined);
+    const planned = await call("leio_code_context", {
+      task: "encode_payload MCP_SURFACE_TOKEN", limit: 6, read_budget: 1024, test_slots: 0,
+    });
+    assert.equal(planned.isError, false);
+    const plan = planned.structuredContent.envelope.entities[0].read_plan;
+    assert.equal(plan.budget_bytes, 1024);
+    assert.ok(plan.source_bytes > 0 && plan.source_bytes <= 1024);
+    assert.equal(plan.test_target, 0);
+    assert.match(planned.content[0].text, /Reading plan uses/);
     const orientation = context.structuredContent.orientation;
     assert.equal(orientation.provider.transport, "stdio");
     assert.match(orientation.provider.binary_version, /leio-code/);

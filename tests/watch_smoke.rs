@@ -64,9 +64,14 @@ fn reindex_after_file_change() {
 fn ignores_changes_under_dot_leio_code() {
     let tmp = TempDir::new().expect("tempdir");
     let root = tmp.path();
-    fs::write(root.join("seed.rs"), "fn seed() {}\n").unwrap();
-
     let session = session(root, 200);
+    // Some backends deliver pending seed events even when the seed predates
+    // subscription. Observe a real write first, then verify the watcher's own
+    // index publication and the additional cache writes cause no second event.
+    fs::write(root.join("seed.rs"), "fn seed() {}\n").unwrap();
+    session
+        .wait_for_next_reindex(Duration::from_secs(3))
+        .expect("the seed file must trigger an initial reindex");
 
     // Create .leio-code/cache/foo.txt — writes here MUST be filtered or the
     // index save itself would retrigger the watcher in a tight loop.
@@ -80,7 +85,7 @@ fn ignores_changes_under_dot_leio_code() {
         "writes under .leio-code/ must not trigger a reindex (got {:?})",
         result
     );
-    assert_eq!(session.reindex_count(), 0);
+    assert_eq!(session.reindex_count(), 1);
 }
 
 #[test]

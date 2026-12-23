@@ -3,13 +3,15 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID, createHash } from "node:crypto";
-import { execFileSync, spawn } from "node:child_process";
+import { activeSignal, shareWork, extractTrailingJson, runProcess as runCliProcess } from "../mcp/cli-process.js";
+import { installViews, registerView, viewHtml } from "../mcp/app-ui.js";
+import { onFileChange } from "../mcp/index-resources.js";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
+import { NodeStreamableHTTPServerTransport, toNodeHandler } from "@modelcontextprotocol/node";
 import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
 import { z } from "zod";
 import { SignJWT, importPKCS8 } from "jose";
@@ -58,6 +60,8 @@ import {
   finalizeCallToolResult,
   installModernProtocol,
   isStatelessHttpRequest,
+  restrictSubscriptions,
+  fault,
   protocolMeta,
   validateHttpProtocolRequest,
   wrapToolHandler,
@@ -65,6 +69,10 @@ import {
 import { buildTenantScopeEnv } from "./tenant-scope.mjs";
 import { resolveBinaryPath as resolveTrustedBinary } from "../mcp/resolve-binary.js";
 import { appToolNameMap, mapToolNameToAppSurface } from "./tool-name-map.js";
+import {
+  auditArguments, contextArguments, doctorArguments, fullDiagnostics, graphArguments,
+  lookupArguments, queryFields,
+} from "../mcp/query-input.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -112,9 +120,23 @@ function isLoopbackHost(value) {
   return normalized === "127.0.0.1" || normalized === "localhost" || normalized === "::1";
 }
 
-function buildMcpCorsOrigins() {
+function buildMcpCorsOrigins(localPort) {
   const configured = parseCsvList(process.env.LEIO_APPS_SDK_CORS_ORIGINS);
-  return Array.from(new Set([...DEFAULT_MCP_CORS_ORIGINS, ...configured]));
+  const origins = new Set([...DEFAULT_MCP_CORS_ORIGINS, ...configured]);
+  // Port 0 requests an ephemeral listener. Only trust the bound socket's
+  // actual local port, never a port supplied in an incoming Host header.
+  if (isLoopbackHost(host) && localPort) {
+    for (const local of ["127.0.0.1", "localhost", "[::1]"]) {
+      origins.add(new URL("http://" + local + ":" + localPort).origin);
+    }
+  }
+  if (process.env.LEIO_APPS_SDK_PUBLIC_URL) {
+    const url = new URL(process.env.LEIO_APPS_SDK_PUBLIC_URL);
+    if (url.protocol === "https:" || (url.protocol === "http:" && isLoopbackHost(url.hostname))) {
+      origins.add(url.origin);
+    }
+  }
+  return [...origins];
 }
 
 function buildAllowedHosts() {
@@ -145,10 +167,9 @@ function buildAllowedHosts() {
 
 function applyMcpCorsHeaders(req, res) {
   const origin = typeof req.headers.origin === "string" ? req.headers.origin : "";
-  const allowed = buildMcpCorsOrigins();
-  if (origin && allowed.includes(origin)) {
+  res.vary("Origin");
+  if (origin && buildMcpCorsOrigins(req.socket.localPort).includes(origin)) {
     res.setHeader("Access-Control-Allow-Origin", origin);
-    res.setHeader("Vary", "Origin");
     res.setHeader("Access-Control-Allow-Credentials", "true");
   }
   res.setHeader(
@@ -162,12 +183,14 @@ function applyMcpCorsHeaders(req, res) {
       "Authorization",
       "Mcp-Session-Id",
       "Last-Event-ID",
-      "mcp-protocol-version",
+      "MCP-Protocol-Version",
+      "Mcp-Method",
+      "Mcp-Name",
     ].join(", "),
   );
   res.setHeader(
     "Access-Control-Expose-Headers",
-    "Mcp-Session-Id, MCP-Protocol-Version",
+    "Mcp-Session-Id, MCP-Protocol-Version, WWW-Authenticate",
   );
   res.setHeader("Access-Control-Max-Age", "86400");
 }
@@ -452,6 +475,7 @@ async function fetchVigorosAccessToken() {
     grant_type: "client_credentials",
     client_id: vigorosBridge.clientId,
     client_secret: vigorosBridge.clientSecret,
+    resource: vigorosBridge.mcpUrl,
   });
   if (vigorosBridge.scopes) {
     body.set("scope", vigorosBridge.scopes);
@@ -459,6 +483,8 @@ async function fetchVigorosAccessToken() {
 
   const response = await fetch(vigorosBridge.tokenUrl, {
     method: "POST",
+    redirect: "error",
+    signal: activeSignal(AbortSignal.timeout(15000)),
     headers: {
       "content-type": "application/x-www-form-urlencoded",
       accept: "application/json",
@@ -493,11 +519,13 @@ async function callVigorosTool(name, args) {
         }
       : undefined,
   });
-  const client = new Client({ name: "leio-code-vigoros-bridge", version: "2.0.0" });
+  const client = new Client({ name: "leio-code-vigoros-bridge", version: IMPLEMENTATION_APPS_SDK.version }, { versionNegotiation: { mode: "auto" } });
 
   try {
-    await client.connect(transport);
-    return await client.callTool({ name, arguments: args });
+    const signal = activeSignal();
+    signal?.throwIfAborted();
+    await client.connect(transport, { signal });
+    return await client.callTool({ name, arguments: args }, { signal });
   } finally {
     await client.close().catch(() => {});
   }
@@ -585,67 +613,9 @@ function buildInvocation(cliArgs) {
 }
 
 function runProcess(command, args, cwd, timeoutMs, options = {}) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, {
-      cwd,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        ...process.env,
-        ...(options.env ?? {}),
-        LEIO_DISABLE_NATIVE_DOCTORS: "1",
-      },
-    });
-
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    let timer = null;
-
-    if (timeoutMs > 0) {
-      timer = setTimeout(() => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        child.kill("SIGTERM");
-        reject(new Error(`leio-code timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-    }
-
-    child.stdout.on("data", (chunk) => {
-      stdout += chunk.toString();
-    });
-
-    child.stderr.on("data", (chunk) => {
-      stderr += chunk.toString();
-    });
-
-    child.on("error", (error) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      if (timer) {
-        clearTimeout(timer);
-      }
-      reject(error);
-    });
-
-    child.on("close", (code, signal) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      if (timer) {
-        clearTimeout(timer);
-      }
-      resolve({
-        code: code ?? 1,
-        signal: signal ?? null,
-        stdout,
-        stderr,
-      });
-    });
+  return runCliProcess(command, args, cwd, timeoutMs, {
+    ...options.env,
+    LEIO_DISABLE_NATIVE_DOCTORS: "1",
   });
 }
 
@@ -789,7 +759,9 @@ function buildGitHubAppConfig() {
 const githubApp = buildGitHubAppConfig();
 
 async function githubFetchJson(url, init = {}) {
-  const response = await fetch(url, init);
+  const response = await fetch(url, {
+    ...init, signal: activeSignal(init.signal ?? AbortSignal.timeout(30000)),
+  });
   const text = await response.text();
   const payload = text ? JSON.parse(text) : null;
   if (!response.ok) {
@@ -1109,48 +1081,39 @@ async function ensureRepoCheckout(repoUrlInput, gitRefInput, authContext = {}) {
   const cacheKey = buildRepoCacheKey(repoUrl, gitRef, authKey);
   const checkoutPath = path.join(checkoutRoot, cacheKey);
 
-  if (!checkoutLocks.has(cacheKey)) {
-    checkoutLocks.set(
-      cacheKey,
-      (async () => {
-        fs.mkdirSync(checkoutRoot, { recursive: true });
+  return shareWork(checkoutLocks, cacheKey, async () => {
+    fs.mkdirSync(checkoutRoot, { recursive: true });
 
-        if (!fs.existsSync(path.join(checkoutPath, ".git"))) {
-          fs.rmSync(checkoutPath, { recursive: true, force: true });
-          await runGit(
-            ["clone", "--depth", "1", repoUrl, checkoutPath],
-            checkoutRoot,
-            repoUrl,
-            context,
-          );
-        }
+    if (!fs.existsSync(path.join(checkoutPath, ".git"))) {
+      fs.rmSync(checkoutPath, { recursive: true, force: true });
+      await runGit(
+        ["clone", "--depth", "1", repoUrl, checkoutPath],
+        checkoutRoot,
+        repoUrl,
+        context,
+      );
+    }
 
-        await runGit(["remote", "set-url", "origin", repoUrl], checkoutPath, repoUrl, context);
+    await runGit(["remote", "set-url", "origin", repoUrl], checkoutPath, repoUrl, context);
 
-        if (gitRef) {
-          await runGit(["fetch", "--depth", "1", "origin", gitRef], checkoutPath, repoUrl, context);
-        } else {
-          await runGit(["fetch", "--depth", "1", "origin"], checkoutPath, repoUrl, context);
-        }
+    if (gitRef) {
+      await runGit(["fetch", "--depth", "1", "origin", gitRef], checkoutPath, repoUrl, context);
+    } else {
+      await runGit(["fetch", "--depth", "1", "origin"], checkoutPath, repoUrl, context);
+    }
 
-        await runGit(["checkout", "--force", "FETCH_HEAD"], checkoutPath, repoUrl, context);
-        const revision = (await runGit(
-          ["rev-parse", "HEAD"],
-          checkoutPath,
-          repoUrl,
-          context,
-        )).stdout.trim();
-        return {
-          repoRoot: checkoutPath,
-          revision: revision || null,
-        };
-      })().finally(() => {
-        checkoutLocks.delete(cacheKey);
-      }),
-    );
-  }
-
-  return checkoutLocks.get(cacheKey);
+    await runGit(["checkout", "--force", "FETCH_HEAD"], checkoutPath, repoUrl, context);
+    const revision = (await runGit(
+      ["rev-parse", "HEAD"],
+      checkoutPath,
+      repoUrl,
+      context,
+    )).stdout.trim();
+    return {
+      repoRoot: checkoutPath,
+      revision: revision || null,
+    };
+  });
 }
 
 async function resolveRepoRevision(repoRoot, repoUrl = null, authContext = null) {
@@ -1202,33 +1165,24 @@ async function ensureRepoIndexed(repoRoot, revision = null) {
     return;
   }
 
-  if (!indexLocks.has(repoRoot)) {
-    indexLocks.set(
-      repoRoot,
-      (async () => {
-        fs.mkdirSync(path.dirname(indexPath), { recursive: true });
-        const invocation = buildInvocation(["index", "--repo", repoRoot]);
-        const execution = await runProcess(
-          invocation.command,
-          invocation.args,
-          invocation.cwd,
-          defaultIndexTimeoutMs,
-        );
-        if (execution.code !== 0) {
-          const detail = execution.stderr.trim() || execution.stdout.trim();
-          throw new Error(detail || `leio-code index failed for ${repoRoot}`);
-        }
-
-        if (currentRevision) {
-          fs.writeFileSync(revisionPath, `${currentRevision}\n`, "utf8");
-        }
-      })().finally(() => {
-        indexLocks.delete(repoRoot);
-      }),
+  return shareWork(indexLocks, repoRoot, async () => {
+    fs.mkdirSync(path.dirname(indexPath), { recursive: true });
+    const invocation = buildInvocation(["index", "--repo", repoRoot]);
+    const execution = await runProcess(
+      invocation.command,
+      invocation.args,
+      invocation.cwd,
+      defaultIndexTimeoutMs,
     );
-  }
+    if (execution.code !== 0) {
+      const detail = execution.stderr.trim() || execution.stdout.trim();
+      throw new Error(detail || `leio-code index failed for ${repoRoot}`);
+    }
 
-  return indexLocks.get(repoRoot);
+    if (currentRevision) {
+      fs.writeFileSync(revisionPath, `${currentRevision}\n`, "utf8");
+    }
+  });
 }
 
 async function resolveRuntimeRepoTarget(options = {}) {
@@ -1306,43 +1260,10 @@ async function resolveRuntimeRepoTarget(options = {}) {
   };
 }
 
-function extractTrailingJson(stdout) {
-  const trimmed = stdout.trim();
-  if (!trimmed) {
-    return null;
-  }
-
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    // Progress lines may precede the final JSON envelope.
-  }
-
-  const lines = trimmed.split(/\r?\n/);
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    if (!lines[i].trim().startsWith("{")) {
-      continue;
-    }
-
-    const candidate = lines.slice(i).join("\n");
-    try {
-      return JSON.parse(candidate);
-    } catch {
-      // Keep scanning upward.
-    }
-  }
-
-  return null;
-}
-
 function buildToolMeta(invoking, invoked, securitySchemes) {
   return {
-    ...protocolMeta(),
+    ...protocolMeta({}, IMPLEMENTATION_APPS_SDK),
     securitySchemes,
-    ui: {
-      resourceUri: widgetUri,
-      visibility: ["model", "app"],
-    },
     "openai/outputTemplate": widgetUri,
     "openai/widgetAccessible": true,
     "openai/toolInvocation/invoking": invoking,
@@ -1520,6 +1441,31 @@ function currentRepoTargetFromStructuredContent(structuredContent) {
     repoUrl: structuredContent?.repo_url ?? null,
     gitRef: structuredContent?.git_ref ?? null,
     revision: structuredContent?.revision ?? null,
+  };
+}
+
+const repositoryTargetFields = {
+  repo_root: z
+    .string()
+    .describe("Absolute repository root on the server to inspect.")
+    .optional(),
+  repo_url: z
+    .string()
+    .describe("Allowlisted HTTPS Git repository URL or GitHub owner/repo shorthand to inspect.")
+    .optional(),
+  git_ref: z
+    .string()
+    .describe("Optional branch, tag, or commit to checkout when repo_url is used.")
+    .optional(),
+};
+
+function hostedQueryScope({ repo_root, repo_url, git_ref }, extra) {
+  return {
+    repoRoot: repo_root,
+    repoUrl: repo_url,
+    gitRef: git_ref,
+    sessionId: extra?.sessionId ?? null,
+    authInfo: extra?.authInfo ?? null,
   };
 }
 
@@ -1857,41 +1803,34 @@ async function buildCarlosMottaSpecialistResult({
   };
 }
 
-function getServer() {
-  const server = new McpServer(
-    IMPLEMENTATION_APPS_SDK,
-    appsSdkServerOptions(),
-  );
+function getServer({ stateless = false, extensions = [], register, notify } = {}) {
+  const options = appsSdkServerOptions();
+  if (stateless) options.capabilities.resources.subscribe = true;
+  const server = new McpServer(IMPLEMENTATION_APPS_SDK, { ...options, extensions });
+  // A local harness can register SDK primitives on this same server, before
+  // the hosted-only tool adapter. The executable never loads a test module.
+  const interactive = register?.(server, notify);
   const registerTool = server.registerTool.bind(server);
   server.registerTool = (name, config, handler) =>
     registerTool(
       name,
       {
         ...config,
+        inputSchema: z.object(config.inputSchema),
         execution: config.execution ?? TOOL_EXECUTION_FORBIDDEN,
         _meta: {
-          ...protocolMeta({ tool: name }),
+          ...protocolMeta({ tool: name }, IMPLEMENTATION_APPS_SDK),
           ...(config._meta ?? {}),
         },
       },
-      wrapToolHandler(handler),
+      wrapToolHandler((args, ctx) => handler(args, { sessionId: ctx.sessionId, authInfo: ctx.http?.authInfo }), IMPLEMENTATION_APPS_SDK),
     );
 
-  server.registerResource("leio-code-widget", widgetUri, {}, async () => ({
-    contents: [
-      {
-        uri: widgetUri,
-        mimeType: "text/html;profile=mcp-app",
-        text: fs.readFileSync(widgetPath, "utf8"),
-        _meta: {
-          ui: { prefersBorder: true },
-          "openai/widgetDescription":
-            "Capability-aware LEIO Code results for repository status, lookup, explainability, and doctors.",
-          ...buildWidgetMetadata(),
-        },
-      },
-    ],
-  }));
+  registerView(server, "leio-code-widget", widgetUri, widgetPath, "LEIO Code repository", {
+    "openai/widgetDescription": "Repository status, lookup, explanations and diagnostics.",
+    ...buildWidgetMetadata(),
+  });
+  installViews(server, widgetUri);
 
   server.registerTool(
     "inspect_repository_capabilities",
@@ -1900,18 +1839,7 @@ function getServer() {
       description:
         "Return the current workspace profile, optional workspace facets, and the find/explain/doctor families that are meaningful for this repository. Provide repo_url to analyze an allowlisted HTTPS Git repository URL or GitHub owner/repo shorthand.",
       inputSchema: {
-        repo_root: z
-          .string()
-          .describe("Absolute repository root on the server to inspect.")
-          .optional(),
-        repo_url: z
-          .string()
-          .describe("Allowlisted HTTPS Git repository URL or GitHub owner/repo shorthand to inspect.")
-          .optional(),
-        git_ref: z
-          .string()
-          .describe("Optional branch, tag, or commit to checkout when repo_url is used.")
-          .optional(),
+        ...repositoryTargetFields,
       },
       securitySchemes: auth.getSecuritySchemes("inspect_repository_capabilities"),
       annotations: readOnlyAnnotations,
@@ -1947,18 +1875,7 @@ function getServer() {
       description:
         "Return an instant LEIO Code snapshot: index freshness, optional workspace facets, and current capabilities. Provide repo_url to analyze an allowlisted HTTPS Git repository URL or GitHub owner/repo shorthand.",
       inputSchema: {
-        repo_root: z
-          .string()
-          .describe("Absolute repository root on the server to inspect.")
-          .optional(),
-        repo_url: z
-          .string()
-          .describe("Allowlisted HTTPS Git repository URL or GitHub owner/repo shorthand to inspect.")
-          .optional(),
-        git_ref: z
-          .string()
-          .describe("Optional branch, tag, or commit to checkout when repo_url is used.")
-          .optional(),
+        ...repositoryTargetFields,
       },
       securitySchemes: auth.getSecuritySchemes("inspect_repository_status"),
       annotations: readOnlyAnnotations,
@@ -1991,42 +1908,9 @@ function getServer() {
       description:
         "Build an agent-ready context bundle for a task, including ordered zones, instruction sources, memory sources, verification anchors, ranked files, symbols, graph follow-ups, tests, risk notes, and doctor suggestions. Provide repo_url to analyze an allowlisted HTTPS Git repository URL or GitHub owner/repo shorthand.",
       inputSchema: {
-        repo_root: z
-          .string()
-          .describe("Absolute repository root on the server to inspect.")
-          .optional(),
-        repo_url: z
-          .string()
-          .describe("Allowlisted HTTPS Git repository URL or GitHub owner/repo shorthand to inspect.")
-          .optional(),
-        git_ref: z
-          .string()
-          .describe("Optional branch, tag, or commit to checkout when repo_url is used.")
-          .optional(),
-        task: z
-          .string()
-          .min(1)
-          .describe("Natural-language task, symbol, path, env var, Redis key, or feature area to prepare context for. Optional when diff=true.")
-          .optional(),
-        diff: z
-          .boolean()
-          .optional()
-          .describe(
-            "Seed context from uncommitted/staged git changes (--diff), boosting modified files, 1-hop importers, and missing co-edit partners.",
-          ),
-        limit: z
-          .number()
-          .int()
-          .min(1)
-          .max(40)
-          .default(8)
-          .describe("Maximum number of ranked files/entities to include."),
-        full: z
-          .boolean()
-          .optional()
-          .describe(
-            "Emit the exhaustive bundle (uncapped per-file entity lists and the full workspace capabilities block). The default bundle is the diet shape; use full only when exhaustive detail is required.",
-          ),
+        ...repositoryTargetFields,
+        ...queryFields.context,
+        limit: queryFields.context.limit.default(8),
       },
       securitySchemes: auth.getSecuritySchemes("prepare_repository_context"),
       annotations: readOnlyAnnotations,
@@ -2037,32 +1921,12 @@ function getServer() {
         auth.getSecuritySchemes("prepare_repository_context"),
       ),
     },
-    async ({ repo_root, repo_url, git_ref, task, diff, limit, full }, extra) => {
+    async (input, extra) => {
       const authError = auth.ensureToolAccess("prepare_repository_context", extra);
       if (authError) {
         return authError;
       }
-      if (!diff && !task) {
-        return toolError("task is required for prepare_repository_context unless diff=true");
-      }
-      const contextArgs = ["context"];
-      if (task) {
-        contextArgs.push(task);
-      }
-      if (diff) {
-        contextArgs.push("--diff");
-      }
-      contextArgs.push("--limit", String(limit ?? 8));
-      if (full) {
-        contextArgs.push("--full");
-      }
-      return invokeLeioTool(contextArgs, {
-        repoRoot: repo_root,
-        repoUrl: repo_url,
-        gitRef: git_ref,
-        sessionId: extra?.sessionId ?? null,
-        authInfo: extra?.authInfo ?? null,
-      });
+      return invokeLeioTool(contextArguments(input), hostedQueryScope(input, extra));
     },
   );
 
@@ -2139,44 +2003,9 @@ function getServer() {
       description:
         "Search indexed repository entities such as symbols, env vars, Redis keys, routes, services, binaries, and optional deploy topology when present. Supports format=jsonld and where=<jq-subset> filtering. Provide repo_url to analyze an allowlisted HTTPS Git repository URL or GitHub owner/repo shorthand.",
       inputSchema: {
-        repo_root: z
-          .string()
-          .describe("Absolute repository root on the server to inspect.")
-          .optional(),
-        repo_url: z
-          .string()
-          .describe("Allowlisted HTTPS Git repository URL or GitHub owner/repo shorthand to inspect.")
-          .optional(),
-        git_ref: z
-          .string()
-          .describe("Optional branch, tag, or commit to checkout when repo_url is used.")
-          .optional(),
+        ...repositoryTargetFields,
         kind: z.enum(findKinds),
-        needle: z
-          .string()
-          .min(1)
-          .describe(
-            "Search needle. Required for all find kinds except binary and route (where omitting needle returns the full registry).",
-          )
-          .optional(),
-        method: z
-          .string()
-          .min(1)
-          .describe("Optional HTTP method filter (e.g. POST) when kind=route.")
-          .optional(),
-        format: z
-          .enum(["json", "jsonld"])
-          .describe(
-            "Output format: json (default envelope) or jsonld (@context/@id/@type for filtering and SPARQL ingest).",
-          )
-          .optional(),
-        where: z
-          .string()
-          .min(1)
-          .describe(
-            "Optional jq-subset filter applied to JSON-LD output (implies format=jsonld unless format is set explicitly).",
-          )
-          .optional(),
+        ...queryFields.find,
       },
       securitySchemes: auth.getSecuritySchemes("search_repository"),
       annotations: readOnlyAnnotations,
@@ -2187,34 +2016,12 @@ function getServer() {
         auth.getSecuritySchemes("search_repository"),
       ),
     },
-    async ({ repo_root, repo_url, git_ref, kind, needle, method, format, where }, extra) => {
+    async (input, extra) => {
       const authError = auth.ensureToolAccess("search_repository", extra);
       if (authError) {
         return authError;
       }
-      if (kind !== "binary" && kind !== "route" && !needle) {
-        throw new Error(`needle is required for find kind "${kind}"`);
-      }
-      const args = ["find", kind];
-      if (needle) {
-        args.push(needle);
-      }
-      if (method) {
-        args.push("--method", method);
-      }
-      if (format) {
-        args.push("--format", format);
-      }
-      if (where) {
-        args.push("--where", where);
-      }
-      return invokeLeioTool(args, {
-        repoRoot: repo_root,
-        repoUrl: repo_url,
-        gitRef: git_ref,
-        sessionId: extra?.sessionId ?? null,
-        authInfo: extra?.authInfo ?? null,
-      });
+      return invokeLeioTool(lookupArguments("find", input), hostedQueryScope(input, extra));
     },
   );
 
@@ -2225,18 +2032,7 @@ function getServer() {
       description:
         "Use this when exact entity lookup is insufficient and semantic or FCA-backed retrieval is needed across the selected repository. Runs read-only `leio-code find symbol` over the local Arrow node store (`.leio-code/exports/arrow-nodes-v1/nodes.arrow`); it never mutates the repository. Provide repo_url to analyze an allowlisted HTTPS Git repository URL or GitHub owner/repo shorthand.",
       inputSchema: {
-        repo_root: z
-          .string()
-          .describe("Absolute repository root on the server to inspect.")
-          .optional(),
-        repo_url: z
-          .string()
-          .describe("Allowlisted HTTPS Git repository URL or GitHub owner/repo shorthand to inspect.")
-          .optional(),
-        git_ref: z
-          .string()
-          .describe("Optional branch, tag, or commit to checkout when repo_url is used.")
-          .optional(),
+        ...repositoryTargetFields,
         query: z
           .string()
           .trim()
@@ -2285,33 +2081,9 @@ function getServer() {
       description:
         "Explain runtime lineage or operational meaning for env vars, Redis keys, binaries, routes, and optional deploy or cartridge topology. Supports format=jsonld and where=<jq-subset> filtering. Provide repo_url to analyze an allowlisted HTTPS Git repository URL or GitHub owner/repo shorthand.",
       inputSchema: {
-        repo_root: z
-          .string()
-          .describe("Absolute repository root on the server to inspect.")
-          .optional(),
-        repo_url: z
-          .string()
-          .describe("Allowlisted HTTPS Git repository URL or GitHub owner/repo shorthand to inspect.")
-          .optional(),
-        git_ref: z
-          .string()
-          .describe("Optional branch, tag, or commit to checkout when repo_url is used.")
-          .optional(),
+        ...repositoryTargetFields,
         kind: z.enum(explainKinds),
-        needle: z.string().optional(),
-        format: z
-          .enum(["json", "jsonld"])
-          .describe(
-            "Output format: json (default envelope) or jsonld (@context/@id/@type for filtering and SPARQL ingest).",
-          )
-          .optional(),
-        where: z
-          .string()
-          .min(1)
-          .describe(
-            "Optional jq-subset filter applied to JSON-LD output (implies format=jsonld unless format is set explicitly).",
-          )
-          .optional(),
+        ...queryFields.explain,
       },
       securitySchemes: auth.getSecuritySchemes("explain_repository"),
       annotations: readOnlyAnnotations,
@@ -2322,31 +2094,12 @@ function getServer() {
         auth.getSecuritySchemes("explain_repository"),
       ),
     },
-    async ({ repo_root, repo_url, git_ref, kind, needle, format, where }, extra) => {
+    async (input, extra) => {
       const authError = auth.ensureToolAccess("explain_repository", extra);
       if (authError) {
         return authError;
       }
-      if (!needle) {
-        throw new Error(`needle is required for explain kind "${kind}"`);
-      }
-      const args = ["explain", kind];
-      if (needle) {
-        args.push(needle);
-      }
-      if (format) {
-        args.push("--format", format);
-      }
-      if (where) {
-        args.push("--where", where);
-      }
-      return invokeLeioTool(args, {
-        repoRoot: repo_root,
-        repoUrl: repo_url,
-        gitRef: git_ref,
-        sessionId: extra?.sessionId ?? null,
-        authInfo: extra?.authInfo ?? null,
-      });
+      return invokeLeioTool(lookupArguments("explain", input), hostedQueryScope(input, extra));
     },
   );
 
@@ -2357,25 +2110,9 @@ function getServer() {
       description:
         "Run LEIO Code doctors (CLI `leio-code doctor`) when the repository profile exposes them. Use `all` for a full sweep, a targeted doctor kind, or explain:<rule>/explain-list/suggest:<rule>/triage/playbook/playbook-sync. Pass format=sarif for SARIF 2.1.0 output. This is NOT the composite CLI `leio-code audit --strict` — use `audit_repository_rollup` for that. Provide repo_url to analyze an allowlisted HTTPS Git repository URL or GitHub owner/repo shorthand.",
       inputSchema: {
-        repo_root: z
-          .string()
-          .describe("Absolute repository root on the server to inspect.")
-          .optional(),
-        repo_url: z
-          .string()
-          .describe("Allowlisted HTTPS Git repository URL or GitHub owner/repo shorthand to inspect.")
-          .optional(),
-        git_ref: z
-          .string()
-          .describe("Optional branch, tag, or commit to checkout when repo_url is used.")
-          .optional(),
+        ...repositoryTargetFields,
         kind: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9:_-]{0,99}$/).default("all"),
-        format: z
-          .enum(["json", "sarif"])
-          .describe(
-            "Diagnostic output format: json (default QueryEnvelope) or sarif (SARIF 2.1.0 machine report).",
-          )
-          .optional(),
+        ...queryFields.doctor,
       },
       securitySchemes: auth.getSecuritySchemes("audit_repository_contracts"),
       annotations: readOnlyAnnotations,
@@ -2386,7 +2123,7 @@ function getServer() {
         auth.getSecuritySchemes("audit_repository_contracts"),
       ),
     },
-    async ({ repo_root, repo_url, git_ref, kind, format }, extra) => {
+    async (input, extra) => {
       const authError = auth.ensureToolAccess(
         "audit_repository_contracts",
         extra,
@@ -2394,18 +2131,7 @@ function getServer() {
       if (authError) {
         return authError;
       }
-      const args = ["doctor", kind];
-      if (format === "sarif") {
-        args.push("--format", "sarif");
-      }
-      return invokeLeioTool(args, {
-        repoRoot: repo_root,
-        repoUrl: repo_url,
-        gitRef: git_ref,
-        sessionId: extra?.sessionId ?? null,
-        authInfo: extra?.authInfo ?? null,
-        timeoutMs: 30000,
-      });
+      return invokeLeioTool(doctorArguments(input), { ...hostedQueryScope(input, extra), timeoutMs: 30000 });
     },
   );
 
@@ -2417,30 +2143,10 @@ function getServer() {
       description:
         "Structural code topology: who calls what, who imports what, what symbols live in a file. Prefer this over search_repository for call-chain and dependency questions. Maps to CLI `leio-code graph`. Provide repo_url to analyze an allowlisted HTTPS Git repository URL or GitHub owner/repo shorthand.",
       inputSchema: {
-        repo_root: z
-          .string()
-          .describe("Absolute repository root on the server to inspect.")
-          .optional(),
-        repo_url: z
-          .string()
-          .describe("Allowlisted HTTPS Git repository URL or GitHub owner/repo shorthand to inspect.")
-          .optional(),
-        git_ref: z
-          .string()
-          .describe("Optional branch, tag, or commit to checkout when repo_url is used.")
-          .optional(),
+        ...repositoryTargetFields,
         kind: z.enum(graphKinds).describe("Structural graph query kind."),
-        needle: z
-          .string()
-          .min(1)
-          .describe("Symbol name, file path, or import literal. Omit for kind=dead-code.")
-          .optional(),
-        full: z
-          .boolean()
-          .optional()
-          .describe(
-            "Return complete diagnostics; default is a compact editing packet.",
-          ),
+        ...queryFields.graph,
+        full: fullDiagnostics,
       },
       securitySchemes: auth.getSecuritySchemes("graph_repository"),
       annotations: readOnlyAnnotations,
@@ -2451,29 +2157,14 @@ function getServer() {
         auth.getSecuritySchemes("graph_repository"),
       ),
     },
-    async ({ repo_root, repo_url, git_ref, kind, needle, full }, extra) => {
+    async (input, extra) => {
       const authError = auth.ensureToolAccess("graph_repository", extra);
       if (authError) {
         return authError;
       }
-      if (kind !== "dead-code" && !needle) {
-        throw new Error(`graph kind ${kind} requires needle`);
-      }
-      const graphArgs = ["graph", kind];
-      if (needle) {
-        graphArgs.push(needle);
-      }
-      const result = await invokeLeioTool(graphArgs, {
-        repoRoot: repo_root,
-        repoUrl: repo_url,
-        gitRef: git_ref,
-        sessionId: extra?.sessionId ?? null,
-        authInfo: extra?.authInfo ?? null,
-      });
-      return presentHostedGraphResult(result, {
-        full,
-        scope: { kind, needle, repo_root, repo_url, git_ref },
-      });
+
+      const result = await invokeLeioTool(graphArguments(input), hostedQueryScope(input, extra));
+      return presentHostedGraphResult(result, { full: input.full, scope: input });
     },
   );
 
@@ -2488,18 +2179,7 @@ function getServer() {
           .enum(GUIDE_TOPICS)
           .default("general")
           .describe("Which LEIO Code workflow to explain."),
-        repo_root: z
-          .string()
-          .describe("Absolute repository root on the server to inspect.")
-          .optional(),
-        repo_url: z
-          .string()
-          .describe("Allowlisted HTTPS Git repository URL or GitHub owner/repo shorthand to inspect.")
-          .optional(),
-        git_ref: z
-          .string()
-          .describe("Optional branch, tag, or commit to checkout when repo_url is used.")
-          .optional(),
+        ...repositoryTargetFields,
       },
       securitySchemes: auth.getSecuritySchemes("guide_repository_tools"),
       annotations: readOnlyAnnotations,
@@ -2571,26 +2251,8 @@ function getServer() {
       description:
         "Composite pre-deploy audit matching CLI `leio-code audit`: status snapshot + every doctor + capabilities. Set strict=true for the same non-zero exit behavior as `leio-code audit --strict`. Do not confuse with `audit_repository_contracts`, which only runs doctors.",
       inputSchema: {
-        repo_root: z
-          .string()
-          .describe("Absolute repository root on the server to inspect.")
-          .optional(),
-        repo_url: z
-          .string()
-          .describe("Allowlisted HTTPS Git repository URL or GitHub owner/repo shorthand to inspect.")
-          .optional(),
-        git_ref: z
-          .string()
-          .describe("Optional branch, tag, or commit to checkout when repo_url is used.")
-          .optional(),
-        strict: z
-          .boolean()
-          .default(false)
-          .describe("When true, fail if any doctor reports a warning (CLI --strict)."),
-        format: z
-          .enum(["markdown", "json"])
-          .default("markdown")
-          .describe("Report format."),
+        ...repositoryTargetFields,
+        ...queryFields.audit,
       },
       securitySchemes: auth.getSecuritySchemes("audit_repository_rollup"),
       annotations: readOnlyAnnotations,
@@ -2601,103 +2263,96 @@ function getServer() {
         auth.getSecuritySchemes("audit_repository_rollup"),
       ),
     },
-    async ({ repo_root, repo_url, git_ref, strict, format }, extra) => {
+    async (input, extra) => {
       const authError = auth.ensureToolAccess("audit_repository_rollup", extra);
       if (authError) {
         return authError;
       }
-      const args = ["audit", "--format", format ?? "markdown"];
-      if (strict) {
-        args.push("--strict");
-      }
-      return invokeLeioTool(args, {
-        repoRoot: repo_root,
-        repoUrl: repo_url,
-        gitRef: git_ref,
-        sessionId: extra?.sessionId ?? null,
-        authInfo: extra?.authInfo ?? null,
-        timeoutMs: defaultTimeoutMs,
-      });
+      return invokeLeioTool(auditArguments(input), hostedQueryScope(input, extra));
     },
   );
 
-  server.registerTool(
-    "select_repository_target",
-    {
-      title: "Select repository target",
-      description:
-        "Persist the active repository for this ChatGPT session. Supports allowlisted HTTPS public repo URLs directly and private GitHub repositories after the user connects the GitHub App.",
-      inputSchema: {
-        repo_url: z
-          .string()
-          .min(1)
-          .describe("Allowlisted HTTPS Git repository URL or GitHub owner/repo shorthand to analyze."),
-        git_ref: z
-          .string()
-          .describe("Optional branch, tag, or commit to checkout.")
-          .optional(),
+  // Only the legacy ChatGPT session supports implicit repository selection.
+  // Modern callers pass repo_url and git_ref explicitly on every call.
+  if (!stateless) {
+    server.registerTool(
+      "select_repository_target",
+      {
+        title: "Select repository target",
+        description:
+          "Persist the active repository for this ChatGPT session. Supports allowlisted HTTPS public repo URLs directly and private GitHub repositories after the user connects the GitHub App.",
+        inputSchema: {
+          repo_url: z
+            .string()
+            .min(1)
+            .describe("Allowlisted HTTPS Git repository URL or GitHub owner/repo shorthand to analyze."),
+          git_ref: z
+            .string()
+            .describe("Optional branch, tag, or commit to checkout.")
+            .optional(),
+        },
+        securitySchemes: auth.getSecuritySchemes("inspect_repository_status"),
+        annotations: sessionWriteAnnotations,
+        outputSchema: LeioSessionTargetOutputSchema,
+        _meta: buildToolMeta(
+          "Selecting repository…",
+          "Repository selected",
+          auth.getSecuritySchemes("inspect_repository_status"),
+        ),
       },
-      securitySchemes: auth.getSecuritySchemes("inspect_repository_status"),
-      annotations: sessionWriteAnnotations,
-      outputSchema: LeioSessionTargetOutputSchema,
-      _meta: buildToolMeta(
-        "Selecting repository…",
-        "Repository selected",
-        auth.getSecuritySchemes("inspect_repository_status"),
-      ),
-    },
-    async ({ repo_url, git_ref }, extra) => {
-      const authError = auth.ensureToolAccess("inspect_repository_status", extra);
-      if (authError) {
-        return authError;
-      }
-      if (!extra?.sessionId) {
-        throw new Error("select_repository_target requires an MCP session");
-      }
-      return buildStatusToolResult({
-        repoUrl: repo_url,
-        gitRef: git_ref,
-        sessionId: extra.sessionId,
-        authInfo: extra?.authInfo ?? null,
-      });
-    },
-  );
+      async ({ repo_url, git_ref }, extra) => {
+        const authError = auth.ensureToolAccess("inspect_repository_status", extra);
+        if (authError) {
+          return authError;
+        }
+        if (!extra?.sessionId) {
+          throw new Error("select_repository_target requires an MCP session");
+        }
+        return buildStatusToolResult({
+          repoUrl: repo_url,
+          gitRef: git_ref,
+          sessionId: extra.sessionId,
+          authInfo: extra?.authInfo ?? null,
+        });
+      },
+    );
 
-  server.registerTool(
-    "clear_repository_target",
-    {
-      title: "Clear repository target",
-      description:
-        "Clear the active repository selection for this ChatGPT session and fall back to the server default repository.",
-      inputSchema: {},
-      securitySchemes: auth.getSecuritySchemes("inspect_repository_status"),
-      annotations: sessionWriteAnnotations,
-      outputSchema: LeioSessionTargetOutputSchema,
-      _meta: buildToolMeta(
-        "Clearing repository…",
-        "Repository cleared",
-        auth.getSecuritySchemes("inspect_repository_status"),
-      ),
-    },
-    async (_args, extra) => {
-      const authError = auth.ensureToolAccess("inspect_repository_status", extra);
-      if (authError) {
-        return authError;
-      }
-      if (extra?.sessionId) {
-        sessionRepoTargets.delete(extra.sessionId);
-      }
-      return buildStatusToolResult({
-        sessionId: extra?.sessionId ?? null,
-        authInfo: extra?.authInfo ?? null,
-      });
-    },
-  );
+    server.registerTool(
+      "clear_repository_target",
+      {
+        title: "Clear repository target",
+        description:
+          "Clear the active repository selection for this ChatGPT session and fall back to the server default repository.",
+        inputSchema: {},
+        securitySchemes: auth.getSecuritySchemes("inspect_repository_status"),
+        annotations: sessionWriteAnnotations,
+        outputSchema: LeioSessionTargetOutputSchema,
+        _meta: buildToolMeta(
+          "Clearing repository…",
+          "Repository cleared",
+          auth.getSecuritySchemes("inspect_repository_status"),
+        ),
+      },
+      async (_args, extra) => {
+        const authError = auth.ensureToolAccess("inspect_repository_status", extra);
+        if (authError) {
+          return authError;
+        }
+        if (extra?.sessionId) {
+          sessionRepoTargets.delete(extra.sessionId);
+        }
+        return buildStatusToolResult({
+          sessionId: extra?.sessionId ?? null,
+          authInfo: extra?.authInfo ?? null,
+        });
+      },
+    );
+  }
 
   installModernProtocol(server, {
     implementation: IMPLEMENTATION_APPS_SDK,
-    capabilities: appsSdkServerOptions().capabilities,
-    instructions: appsSdkServerOptions().instructions,
+    interactiveTools: interactive?.tools,
+    interactivePrompts: interactive?.prompts,
   });
   return server;
 }
@@ -2708,16 +2363,25 @@ const app = createMcpExpressApp({
   // When binding beyond loopback (Docker --network host / 0.0.0.0), restrict Host.
   ...(host === "0.0.0.0" || host === "::" ? { allowedHosts } : {}),
 });
-const transports = {};
+const transports = new Map();
+const originForbidden = req => req.headers.origin !== undefined &&
+  !buildMcpCorsOrigins(req.socket.localPort).includes(req.headers.origin);
 
-app.use((req, res, next) => {
-  if (req.path === "/mcp" || req.path.startsWith("/mcp/")) {
-    applyMcpCorsHeaders(req, res);
-    if (req.method === "OPTIONS") {
-      res.status(204).end();
-      return;
-    }
+// The SDK installs express.json() before user middleware. Keep parse errors
+// on the protocol surface, without returning Express stacks or input text.
+app.use("/mcp", (error, req, res, next) => {
+  if (originForbidden(req)) return res.status(403).end();
+  if (error.type === "entity.parse.failed") {
+    return res.status(400).json(fault(null, -32700, "Parse error").body);
   }
+  if (error.status === 413) return res.status(413).end();
+  next(error);
+});
+
+app.use("/mcp", (req, res, next) => {
+  if (originForbidden(req)) return res.status(403).end();
+  applyMcpCorsHeaders(req, res);
+  if (req.method === "OPTIONS") return res.status(204).end();
   next();
 });
 
@@ -2800,7 +2464,7 @@ app.get("/health", (_req, res) => {
 });
 
 app.get("/widget", (_req, res) => {
-  res.type("html").send(fs.readFileSync(widgetPath, "utf8"));
+  res.type("html").send(viewHtml(widgetPath));
 });
 
 app.get("/privacy", (_req, res) => {
@@ -2977,127 +2641,134 @@ if (auth.oauthUiEnabled) {
   });
 }
 
-app.post("/mcp", async (req, res) => {
-  const sessionId = req.headers["mcp-session-id"];
+function sessionOwner(req) {
+  // A legacy ID never replaces authorization. Bind it to the same credentials.
+  return req.auth ? createHash("sha256").update(req.auth.token).digest("hex") : null;
+}
 
+function legacyTransport(req) {
+  const entry = transports.get(req.headers["mcp-session-id"]);
+  return entry && entry.owner === sessionOwner(req) ? entry.transport : undefined;
+}
+
+async function handlePost(req, res, modernPost) {
   try {
-    const ok = await auth.maybeAttachAuthInfo(req, res);
-    if (!ok) {
+    if (!await auth.maybeAttachAuthInfo(req, res)) return;
+    if (!req.is("application/json")) return res.status(415).end();
+    const { headers, body } = req;
+    const invalid = validateHttpProtocolRequest({ headers, body });
+    if (invalid) {
+      if (body?.method && !("id" in body)) return res.status(invalid.status).end();
+      return res.status(invalid.status).json(invalid.body);
+    }
+    if (isStatelessHttpRequest({ headers, body })) {
+      if (!req.accepts("application/json") || !req.accepts("text/event-stream")) {
+        if (!("id" in body)) return res.status(406).end();
+        return res.status(406).json(fault(body, -32600, "Accept JSON and event streams").body);
+      }
+      if (!("id" in body)) return res.status(202).end();
+      // Authorize every protected operation, independently of cacheability.
+      if (auth.enabled && body.method === "tools/call" && auth.protectedTools.has(body.params.name)) {
+        const requiredScopes = auth.getToolScopes(body.params.name);
+        const denied = auth.ensureToolAccess(body.params.name, { authInfo: req.auth });
+        if (denied) {
+          const error = req.auth ? "insufficient_scope" : "invalid_token";
+          res.set("WWW-Authenticate", auth.buildWwwAuthenticate({ error, requiredScopes }));
+          return res.status(req.auth ? 403 : 401).json({ error });
+        }
+      }
+      restrictSubscriptions(body, uri => uri === widgetUri);
+      await modernPost(req, res, body);
       return;
     }
-    const protocolError = validateHttpProtocolRequest({
-      headers: req.headers,
-      body: req.body,
-    });
-    if (protocolError) {
-      res.status(protocolError.status).json(protocolError.body);
-      return;
-    }
-    let transport;
-    if (sessionId && transports[sessionId]) {
-      transport = transports[sessionId];
-    } else if (isStatelessHttpRequest({ headers: req.headers, body: req.body })) {
-      transport = new StreamableHTTPServerTransport({
-        sessionIdGenerator: undefined,
-      });
-      if (transport._webStandardTransport) {
-        transport._webStandardTransport.validateProtocolVersion = () => undefined;
-      }
-      const server = getServer();
-      await server.connect(transport);
-    } else {
-      transport = new StreamableHTTPServerTransport({
-        sessionIdGenerator: () => randomUUID(),
-        onsessioninitialized: (nextSessionId) => {
-          transports[nextSessionId] = transport;
-        },
-      });
-      if (transport._webStandardTransport) {
-        transport._webStandardTransport.validateProtocolVersion = () => undefined;
-      }
 
+    let transport = legacyTransport(req);
+    if (headers["mcp-session-id"] && !transport) return res.status(404).end();
+    if (!transport) {
+      const owner = sessionOwner(req);
+      transport = new NodeStreamableHTTPServerTransport({
+        sessionIdGenerator: () => randomUUID(),
+        onsessioninitialized: sid => transports.set(sid, { transport, owner }),
+      });
       transport.onclose = () => {
         const sid = transport.sessionId;
-        if (sid && transports[sid]) {
-          delete transports[sid];
+        if (sid) {
+          transports.delete(sid);
+          clearSessionRuntimeState(sid);
         }
-        clearSessionRuntimeState(sid);
       };
-
-      const server = getServer();
-      await server.connect(transport);
+      await getServer().connect(transport);
     }
-
-    await transport.handleRequest(req, res, req.body);
+    await transport.handleRequest(req, res, body);
   } catch (error) {
-    console.error("[LEIO Apps SDK] POST /mcp failed", error);
-    if (!res.headersSent) {
-      res.status(500).json({
-        jsonrpc: "2.0",
-        error: {
-          code: -32603,
-          message: "Internal server error",
-        },
-        id: null,
-      });
-    }
+    console.error("[LEIO Apps SDK] POST /mcp failed", error.name);
+    if (!res.headersSent) res.status(500).json(fault(req.body, -32603, "Internal server error").body);
   }
-});
+}
 
-app.get("/mcp", async (req, res) => {
-  const sessionId = req.headers["mcp-session-id"];
-  const ok = await auth.maybeAttachAuthInfo(req, res);
-  if (!ok) {
-    return;
+async function handleLegacyStream(req, res) {
+  if (!await auth.maybeAttachAuthInfo(req, res)) return;
+  if (!req.headers["mcp-session-id"] || req.headers["mcp-protocol-version"] === PROTOCOL_VERSION) {
+    return res.set("Allow", "POST, OPTIONS").status(405).end();
   }
-  const protocolError = validateHttpProtocolRequest({ headers: req.headers });
-  if (protocolError) {
-    res.status(protocolError.status).json(protocolError.body);
-    return;
-  }
-  if (!sessionId || !transports[sessionId]) {
-    res.status(400).send("Invalid or missing session ID");
-    return;
-  }
-
+  const transport = legacyTransport(req);
+  if (!transport) return res.status(404).end();
   try {
-    await transports[sessionId].handleRequest(req, res);
+    await transport.handleRequest(req, res);
   } catch (error) {
-    console.error("[LEIO Apps SDK] GET /mcp failed", error);
-    if (!res.headersSent) {
-      res.status(500).send("Internal server error");
-    }
+    console.error("[LEIO Apps SDK] Legacy stream failed", error.name);
+    if (!res.headersSent) res.status(500).end();
   }
-});
+}
+app.get("/mcp", handleLegacyStream);
+app.delete("/mcp", handleLegacyStream);
 
-app.delete("/mcp", async (req, res) => {
-  const sessionId = req.headers["mcp-session-id"];
-  const ok = await auth.maybeAttachAuthInfo(req, res);
-  if (!ok) {
-    return;
-  }
-  const protocolError = validateHttpProtocolRequest({ headers: req.headers });
-  if (protocolError) {
-    res.status(protocolError.status).json(protocolError.body);
-    return;
-  }
-  if (!sessionId || !transports[sessionId]) {
-    res.status(400).send("Invalid or missing session ID");
-    return;
-  }
-
-  try {
-    await transports[sessionId].handleRequest(req, res);
-  } catch (error) {
-    console.error("[LEIO Apps SDK] DELETE /mcp failed", error);
-    if (!res.headersSent) {
-      res.status(500).send("Internal server error");
-    }
-  }
-});
-
-app.listen(port, host, () => {
-  console.error(
-    `[LEIO Apps SDK] listening on http://${host}:${port} (MCP endpoint: /mcp)`,
+export function listen({ extensions, register, signal } = {}) {
+  const handler = createMcpHandler(
+    () => getServer({ stateless: true, extensions, register, notify: handler.notify }),
+    { legacy: "reject", maxSubscriptions: 64 },
   );
-});
+  const dispatch = toNodeHandler(handler);
+  const streams = new Map();
+  const modernPost = (req, res, message) => {
+    if (message.method === "subscriptions/listen") {
+      streams.set(res, message.id);
+      res.once("close", () => streams.delete(res));
+    }
+    return dispatch(req, res, message);
+  };
+  app.post("/mcp", (req, res) => handlePost(req, res, modernPost));
+  const listener = app.listen(port, host, () => {
+    console.error(`[LEIO Apps SDK] listening on http://${host}:${listener.address().port} (MCP endpoint: /mcp)`);
+  });
+  // The widget is public. Never broadcast repository or session events.
+  const stopWidget = onFileChange(widgetPath, () => handler.notify.resourceUpdated(widgetUri));
+  function shutdown() {
+    listener.close();
+    // A client disconnect needs no message. On server shutdown signal the
+    // termination of each open subscription before the SDK's final result.
+    for (const [res, requestId] of streams) {
+      if (!res.headersSent || res.writableEnded || res.destroyed ||
+          !String(res.getHeader("content-type")).startsWith("text/event-stream")) continue;
+      const end = { jsonrpc: "2.0", method: "notifications/cancelled",
+        params: { requestId, _meta: { "io.modelcontextprotocol/subscriptionId": requestId } } };
+      res.write("event: message\ndata: " + JSON.stringify(end) + "\n\n");
+    }
+    void handler.close();
+    for (const { transport } of transports.values()) void transport.close();
+    setTimeout(() => listener.closeAllConnections(), 5000).unref();
+  }
+  signal?.addEventListener("abort", shutdown, { once: true });
+  listener.once("close", () => {
+    signal?.removeEventListener("abort", shutdown);
+    stopWidget?.();
+    return handler.close();
+  });
+  return listener;
+}
+
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const lifecycle = new AbortController();
+  for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => lifecycle.abort());
+  listen({ signal: lifecycle.signal });
+}

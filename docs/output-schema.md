@@ -802,7 +802,7 @@ incidence-builder contract and the design rationale.
 |---|---|---|
 | `graph.nq` | N-Quads | RDF graph: stable `symbol` URNs, revision-keyed `symbol-occurrence` URNs; predicates include `rdf:type`, `prov:specializationOf`, `containsSymbol`, `importsPath`, `callsName`, and resolved `calls` edges. Default vocabulary `https://example.local/leio/code#`; override with `LEIO_CODE_RDF_NAMESPACE` or `[rdf] namespace`. |
 | `query-cache.json` | JSON | flat `CodeGraphQueryCache` for `crate::graph_query` hot-path lookup (see `src/code_graph.rs`): `symbols{}`, `files{}`, `file_imports{}`, `callers_by_symbol{}`, `callees_by_symbol{}`, `callsites_by_symbol{}`, `file_symbols{}`, plus name/qual-name reverse indexes. Keyed on `revision`. |
-| `manifest.json` | JSON | `version: 7`, `query_cache_version: 12`, `repo_root`, `indexed_at`, `exported_at`, `revision`, `graph_iri` (e.g. `urn:leio:graph:code:<repo>:<revision>`), file/symbol/occurrence/import/call counts, `language_counts{}`, `parse_warning_count`, `source_fingerprint` (sha256 over file path+mtime+language tuples), `code_namespace`. |
+| `manifest.json` | JSON | `version: 8`, `query_cache_version: 13`, `repo_root`, `indexed_at`, `exported_at`, `revision`, `graph_iri` (e.g. `urn:leio:graph:code:<repo>:<revision>`), file/symbol/occurrence/import/call counts, `language_counts{}`, `parse_warning_count`, `source_fingerprint` (sha256 over file path+mtime+language tuples), `code_namespace`. |
 
 Languages parsed: Rust, Python, JavaScript, TypeScript, TSX, C#, Razor, Go, C,
 C++, Bash, Java, Kotlin, HTML, CSS, Swift, SQL, RDF, and Sounio. Files in other
@@ -829,6 +829,15 @@ when a function is declared under that name), to private functions of other
 files, on values whose type only the compiler knows, through imports of files
 outside the index, and to names that stay ambiguous keep only their
 `callsName` literal.
+
+Python imports
+prefer configured workspace layouts, then look for indexed modules and
+packages at the repository root or under `src/`. Multiple matches remain
+visible as candidates. Relative imports respect package depth.
+
+The [local encoder](research/CODE_ENCODER.md) fits a separate in-memory
+projection of program file links. Its versioned `model.bin` is a local
+retrieval artifact. Fitting leaves these RDF export files untouched.
 
 **Envelope (excerpt):**
 
@@ -974,6 +983,16 @@ on:
 ---
 
 ## 11. `leio-code context` — task bundle
+
+With `--read-budget` or MCP `read_budget`, `entities[0].read_plan`
+contains `budget_bytes`, `source_bytes`, `file_limit`, `test_target`,
+`discovery`, `files` and `skipped`. Each file carries `path`, `role`
+(`source` or `test`), `bytes`, `rank`, `support` and `ranges`. Every
+range has one-based inclusive `start_line` and `end_line` plus `bytes`.
+Ranges are ordered, disjoint and counted once. An added test has a null
+rank and records its supporting `seed`, `call_or_import`, `mirrored_name`,
+`lexical` and `affinity`. Ordinary ranked files have null support.
+Skipped rows give a path and reason. See [budgeted reading](CONTEXT_BUNDLE.md#budgeted-reading).
 
 Builds a ranked, bounded working set for a natural-language task. The
 ranking pipeline, intent routes, IDF weighting, and optional graph

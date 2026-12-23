@@ -262,7 +262,7 @@ test("oauth-jwt mode retries discovery after a transient failure instead of pois
             }
             return new Response(
               JSON.stringify({
-                jwks_uri: "https://auth.example.com/.well-known/jwks.json",
+                issuer: "https://auth.example.com", jwks_uri: "https://auth.example.com/.well-known/jwks.json",
               }),
               {
                 status: 200,
@@ -417,7 +417,7 @@ test("auth runtime covers validation errors, scopes, metadata, and header edge c
               return new Response(JSON.stringify({}), { status: 200 });
             }
             return new Response(
-              JSON.stringify({ jwks_uri: "https://auth.example.com/jwks.json" }),
+              JSON.stringify({ issuer: "https://auth.example.com", jwks_uri: "https://auth.example.com/jwks.json" }),
               { status: 200 },
             );
           },

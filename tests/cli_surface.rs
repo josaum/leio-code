@@ -202,6 +202,17 @@ fn context_ranks_the_task_files() {
     let tmp = stage_repo();
     let env = envelope(tmp.path(), &["context", "encode_payload SURFACE_TOKEN"]);
     assert_eq!(env["kind"], "context");
+    let runtime = &env["meta"]["context_runtime"];
+    assert_eq!(
+        runtime["binary_version"],
+        concat!("leio-code ", env!("LEIO_BUILD_VERSION")),
+    );
+    let coverage = &runtime["index"];
+    let index = leio_code::indexer::load_index(Path::new(coverage["path"].as_str().unwrap()))
+        .expect("index reported by context");
+    assert_eq!(coverage["repository"], index.root);
+    assert_eq!(coverage["indexed_files"], index.files.len());
+    assert_eq!(coverage["schema_version"], index.version);
     let files = env["entities"][0]["files_to_read"]
         .as_array()
         .or_else(|| env["meta"]["files_to_read"].as_array())

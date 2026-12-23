@@ -161,3 +161,32 @@ test("catalog timeout: server works with degraded schemas and a healthy binary",
     },
   );
 });
+
+test("context reports captured coverage without a second process or index read", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "leio-mcp-context-bin-"));
+  const trace = join(dir, "invocations.jsonl");
+  const stub = write(dir, "leio-code", `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(trace)}, JSON.stringify(args) + "\\n");
+if (!args.includes("context")) process.exit(1);
+const repo = args[args.indexOf("--repo") + 1];
+const index = {path: repo + "/absent.json", repository: repo, schema_version: 20,
+  indexed_at: "2026-01-01T00:00:00Z", indexed_files: 7, indexed_languages: {rust: 7}};
+console.log(JSON.stringify({schema_version: "test", kind: "context", summary: "fixture",
+  entities: [{files_to_read: []}], evidence: [], warnings: [],
+  meta: {context_runtime: {binary_version: "leio-code fixture", index}}}));
+`);
+  chmodSync(stub, 0o755);
+  await withClient(t, { LEIO_CODE_BIN: stub }, async ({ call }) => {
+    const result = await call("leio_code_context", { task: "fixture" });
+    assert.equal(result.isError, false);
+    const { orientation } = result.structuredContent;
+    assert.equal(orientation.provider.binary_version, "leio-code fixture");
+    assert.equal(orientation.index.state, "available");
+    assert.equal(orientation.index.indexed_files, 7);
+    const invocations = readFileSync(trace, "utf8").trim().split("\n").map(JSON.parse);
+    assert.equal(invocations.filter(args => args.includes("context")).length, 1);
+    assert.ok(invocations.every(args => !args.includes("--version")));
+  });
+});

@@ -22,6 +22,20 @@ test('context opens a grounded definition without guessed URNs or global fuzzy n
  assert.deepEqual(calls[0].arguments,{repo_root:'/repo',session:'agent-a',kind:'goto',needle:'definition:src/a.rs#42'});
 });
 
+test('same-line context opens a named declaration or lists indistinguishable definitions', () => {
+  const files = [
+    {path: 'index.js', symbols: [
+      {name: 'second', kind: 'variable', line: 3, anchor_selection: 'named'},
+      {name: 'owner', kind: 'function', line: 3, anchor_selection: 'named'},
+    ]},
+    {path: 'view.html', symbols: [{name: 'span', line: 1, anchor_selection: 'inventory'}]},
+  ];
+  const calls = contextNextCalls({entities: [{files_to_read: files}]}, {repoRoot: '/repo'});
+  assert.deepEqual(calls.map(c => [c.arguments.kind, c.arguments.needle]), [
+    ['goto', 'definition:index.js#3:second'], ['symbols-in', 'view.html'],
+  ]);
+});
+
 test('compact context respects an explicit file limit in both result representations', () => {
   const files = Array.from({length: 9}, (_, i) => ({path: `src/file-${i}.rs`}));
   const result = {structuredContent: {ok: true, tool_family: 'context',
@@ -33,4 +47,18 @@ test('compact context respects an explicit file limit in both result representat
     assert.equal(context.omitted_files, files.length - expected);
     assert.deepEqual(response.content[0].text.split('\n').slice(1), files.slice(0, expected).map(f => '- ' + f.path));
   }
+});
+
+test('compact context keeps the encoder identity and cache status, excluding the trace', () => {
+  const codec = {requested: 'lejepa', status: 'applied', cache: 'reused', mode: 'fusion',
+    files_with_bonus: 1, model: {model_id: 'a'.repeat(64), student: 'b3', width: 64}};
+  const context = {selection_policy: {codec: {...codec, model: {...codec.model, fingerprint: 'internal'}},
+    candidate_trace: ['not in compact output']}};
+  const result = {structuredContent: {ok: true, tool_family: 'context', envelope: {entities: [context]}}};
+  const compact = compactEditingResult(result).structuredContent.envelope.entities[0];
+  assert.deepEqual(compact.selection_policy, {codec});
+  assert.equal(compactEditingResult(result, {full: true}), result);
+  context.selection_policy.codec = {requested: 'lejepa', status: 'unavailable', reason: 'sensitive path'};
+  const fallback = compactEditingResult(result).structuredContent.envelope.entities[0];
+  assert.deepEqual(fallback.selection_policy.codec, {requested: 'lejepa', status: 'unavailable'});
 });

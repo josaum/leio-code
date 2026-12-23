@@ -121,50 +121,14 @@ const INTERCEPTED_BUILTINS: [&str; 62] = [
     "variance_of",
 ];
 
-/// Maps a declaration node to a symbol kind.
-///
-/// Sounio has more kinds of declaration than [`SymbolKind`] has variants. An
-/// effect is a set of operations without bodies, so it is an interface; the
-/// scientific declarations are values fixed at compile time, so they are
-/// constants.
-pub(crate) fn symbol_kind(node_kind: &str) -> Option<SymbolKind> {
-    match node_kind {
-        "function_item" | "function_signature_item" => Some(SymbolKind::Function),
-        "struct_item" => Some(SymbolKind::Struct),
-        "enum_item" => Some(SymbolKind::Enum),
-        "trait_item" => Some(SymbolKind::Trait),
-        "effect_item" | "session_item" => Some(SymbolKind::Interface),
-        "type_item" | "unit_item" | "algebra_item" => Some(SymbolKind::TypeAlias),
-        "ontology_class" => Some(SymbolKind::Class),
-        "ontology_role" | "ontology_property" => Some(SymbolKind::Property),
-        "module_declaration" | "ontology_item" | "study_item" => Some(SymbolKind::Module),
-        "const_item"
-        | "let_item"
-        | "models_item"
-        | "policy_item"
-        | "transition_protocol_item"
-        | "alternative_frontier_item"
-        | "validation_item"
-        | "audit_item"
-        | "claim_item"
-        | "causal_graph_item"
-        | "reaction_item"
-        | "study_hypothesis"
-        | "transition_step"
-        | "frontier_candidate" => Some(SymbolKind::Constant),
-        "var_item" => Some(SymbolKind::Variable),
-        _ => None,
-    }
-}
-
 /// The type whose methods `node` declares, as a call names it: `impl Vec<T>`
 /// and `impl a::Vec` both declare the methods of `Vec`.
-pub(crate) fn method_scope(node: Node<'_>, source: &str) -> Option<String> {
+pub(crate) fn method_scope<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
     let name = match node.kind() {
         "impl_item" => {
             let implemented = node.child_by_field_name("type")?;
             match type_name(implemented, source) {
-                Some(name) => return Some(name.to_string()),
+                Some(name) => return Some(name),
                 // `impl Show for [T; 3]` has no name; the text keeps its
                 // methods apart from free functions.
                 None => implemented,
@@ -174,7 +138,7 @@ pub(crate) fn method_scope(node: Node<'_>, source: &str) -> Option<String> {
         _ => return None,
     };
     let text = name.utf8_text(source.as_bytes()).ok()?.trim();
-    (!text.is_empty()).then(|| text.to_string())
+    (!text.is_empty()).then_some(text)
 }
 
 /// The name method lookup knows a type by: no reference, type arguments or

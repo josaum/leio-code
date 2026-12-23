@@ -31,7 +31,7 @@ verify:
 	node --test mcp/resolve-binary.test.js mcp/export-paths.test.js mcp/watch-state.test.js mcp/service-descriptor.test.js
 	python3 tests/test_apps_sdk_start_local.py
 	python3 tests/test_benchmark_models.py
-	python3 -m unittest tests.test_benchmark_retrieval tests.test_evaluate_retrieval
+	python3 -m unittest tests.test_benchmark_retrieval tests.test_evaluate_retrieval tests.test_retrieval_history tests.test_benchmark_encoder
 
 coverage:
 	@if python3 -c "import coverage, pytest" >/dev/null 2>&1; then \

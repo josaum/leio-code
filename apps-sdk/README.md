@@ -1,6 +1,11 @@
 # LEIO Code Apps SDK
 
-Self-host production-capable OpenAI Apps SDK / ChatGPT MCP app for `leio-code`.
+Self-hosted LEIO Code server for [MCP Apps](https://apps.extensions.modelcontextprotocol.io/api/)
+and the OpenAI Apps SDK. The [wire contract](../docs/MCP-SPEC-2025-11-25.md)
+describes the Claude Desktop fallback, interactive input, cancellation,
+progress and the public widget subscription. The server embeds the shared
+View bridge when serving the widget. Use `/widget` or MCP `resources/read`
+to test the complete document.
 (`private: true` — not an npm publish; ChatGPT **store listing** still requires
 your OAuth + legal env + hosted URL — see Production listing env vars below.)
 
@@ -25,7 +30,8 @@ your OAuth + legal env + hosted URL — see Production listing env vars below.)
 - Guide: `guide_repository_tools` (stdio analogue: `leio_code_guide`)
 - Domain specialist `consult_carlos_motta_specialist`: registered **only** when `LEIO_VIGOROS_MCP_URL` is set
 - Routing: [skills/leio-code/SKILL.md](../skills/leio-code/SKILL.md) · gaps: [docs/MCP-SURFACE-GAP.md](../docs/MCP-SURFACE-GAP.md)
-- Wire contract: MCP **2025-11-25** ([docs/MCP-SPEC-2025-11-25.md](../docs/MCP-SPEC-2025-11-25.md)) — `initialize.protocolVersion`, `serverInfo` (title/version/description/websiteUrl/icons), `instructions`, `capabilities.tools`, tool titles/annotations/outputSchema, `execution.taskSupport: forbidden`, `isError` for tool execution failures
+- The [wire contract](../docs/MCP-SPEC-2025-11-25.md) covers stateless MCP **2026-07-28** discovery, tools, prompts, resources, cache hints and completions. Existing clients can still initialize **2025-11-25** sessions.
+- Run `npm test --prefix apps-sdk` from the repository root for the normal catalog. Run `npm run conformance --prefix apps-sdk` for the same HTTP transport with the official suite's named test fixtures on a temporary loopback listener.
 - Evidence contract: successful repository-inspection responses carry
   `urn:leio-code:unsigned-engineering-evidence:v1`, a canonical SHA-256 payload
   digest, `effect=read-only`, and `assurance=unsigned-engineering-evidence`.
@@ -61,7 +67,7 @@ Self-host with `AUTH_MODE=none` is fine for internal use.
 ## Local Run
 
 1. Prefer `bash apps-sdk/scripts/start-local.sh` (or `bash codex/connect.sh`). That pins `LEIO_CODE_REPO_ROOT` to this checkout and listens on `127.0.0.1:8181` by default. `repo_root` is accepted on loopback; hosted binds still reject it unless `LEIO_APPS_SDK_ALLOW_SERVER_REPO_ROOT` is set.
-2. Or run `node server.js` / `npm start` from `apps-sdk`. The server listens on `LEIO_APPS_SDK_HOST` and `LEIO_APPS_SDK_PORT` and exposes `/`, `/health`, `/widget`, and the MCP transport at `/mcp` (`POST` plus session follow-up via `GET` and `DELETE`).
+2. Or run `node server.js` / `npm start` from `apps-sdk`. The server listens on `LEIO_APPS_SDK_HOST` and `LEIO_APPS_SDK_PORT` and exposes `/`, `/health`, `/widget`, and stateless `POST /mcp`. Only initialized legacy sessions use `GET` and `DELETE` for follow-up.
 3. The same runtime also serves public-facing legal/support pages at `/privacy`, `/support`, and `/terms`.
 4. Connect ChatGPT Apps SDK to the MCP endpoint and render the widget resource.
 5. Start from [`.env.example`](.env.example) when you want a real public URL, auth mode, or publisher/support metadata.
@@ -426,7 +432,8 @@ If you want the pieces separately instead of the one-shot helper:
 
 ```bash
 npm run auth:pkce-url
-npm run auth:pkce-exchange -- --code THE_AUTH_CODE --code-verifier THE_ORIGINAL_CODE_VERIFIER
+# Use the exact iss value from the callback when the issuer advertises it.
+npm run auth:pkce-exchange -- --code THE_AUTH_CODE --code-verifier THE_ORIGINAL_CODE_VERIFIER --response-issuer THE_CALLBACK_ISS
 ```
 
 The important distinction is:

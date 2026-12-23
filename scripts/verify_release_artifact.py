@@ -41,6 +41,7 @@ REQUIRED_ARCHIVE_PATHS = (
     "src/doctors/native.rs",
     "scripts/package_codex_plugin.py",
     "scripts/install_codex_plugin.py",
+    "scripts/plugin-paths.txt",
     "packaging/windows/launch.mjs",
 )
 # #release-verify-contract keeps the packaged context benchmark and memory auditable.

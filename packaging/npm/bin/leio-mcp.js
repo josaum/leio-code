@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 import { existsSync } from "node:fs";
-import { spawn } from "node:child_process";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
@@ -37,15 +36,8 @@ if (!server || !codeBin) {
   process.exit(1);
 }
 
-const child = spawn(process.execPath, [server], {
-  stdio: "inherit",
-  env: {
-    ...process.env,
-    LEIO_CODE_BIN: codeBin,
-    LEIO_HARNESS_BIN: harnessBin || "",
-  },
-});
-child.on("exit", (code, signal) => {
-  if (signal && process.platform !== "win32") process.kill(process.pid, signal);
-  process.exit(code ?? 1);
-});
+// The MCP host signals its direct child. Own stdio in that same process
+// so graceful subscription shutdown also works through npm and the wheel.
+process.env.LEIO_CODE_BIN = codeBin;
+process.env.LEIO_HARNESS_BIN = harnessBin || "";
+await import(pathToFileURL(server).href);

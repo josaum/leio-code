@@ -212,77 +212,7 @@ pub struct FileRecord {
     pub unresolved_edges: Vec<UnresolvedEdge>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum SourceLanguage {
-    Rust,
-    Python,
-    JavaScript,
-    TypeScript,
-    Tsx,
-    CSharp,
-    Razor,
-    Go,
-    C,
-    Cpp,
-    Bash,
-    Java,
-    Kotlin,
-    Html,
-    Css,
-    Swift,
-    Json,
-    Toml,
-    Yaml,
-    Sql,
-    Env,
-    Text,
-    /// Makefile-style recipes (`Makefile`, `makefile`, `GNUmakefile`). Used by
-    /// `cross_language::makefile` to attribute script-invocation edges.
-    Make,
-    /// `package.json` script entries. Used by `cross_language::npm_scripts` to
-    /// attribute script-invocation edges; the underlying file is still JSON.
-    NpmScript,
-    /// RDF / OWL documents (`.ttl`, `.owl`, `.jsonld`, `.rdf`, `.nt`, `.nq`,
-    /// `.trig`, `.n3`). Schema terms are extracted by [`crate::ontology`].
-    Rdf,
-    /// Sounio (`.sio`). Grammar in `crates/tree-sitter-sounio`; import and call
-    /// scoping in `crate::sounio`.
-    Sounio,
-}
-
-impl SourceLanguage {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Rust => "rust",
-            Self::Python => "python",
-            Self::JavaScript => "javascript",
-            Self::TypeScript => "typescript",
-            Self::Tsx => "tsx",
-            Self::CSharp => "csharp",
-            Self::Razor => "razor",
-            Self::Go => "go",
-            Self::C => "c",
-            Self::Cpp => "cpp",
-            Self::Bash => "bash",
-            Self::Java => "java",
-            Self::Kotlin => "kotlin",
-            Self::Html => "html",
-            Self::Css => "css",
-            Self::Swift => "swift",
-            Self::Json => "json",
-            Self::Toml => "toml",
-            Self::Yaml => "yaml",
-            Self::Sql => "sql",
-            Self::Env => "env",
-            Self::Text => "text",
-            Self::Make => "make",
-            Self::NpmScript => "npm_script",
-            Self::Rdf => "rdf",
-            Self::Sounio => "sounio",
-        }
-    }
-}
+pub use fast_code_parsers::{SourceLanguage, SymbolKind};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct SymbolOccurrence {
@@ -298,44 +228,6 @@ pub struct SymbolOccurrence {
     /// older `index.json` snapshots remain readable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qual_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum SymbolKind {
-    Function,
-    Class,
-    Struct,
-    Enum,
-    Trait,
-    Interface,
-    TypeAlias,
-    Module,
-    Constant,
-    Method,
-    Variable,
-    /// RDF/OWL property (`owl:ObjectProperty`, `owl:DatatypeProperty`,
-    /// `rdf:Property`, …).
-    Property,
-}
-
-impl SymbolKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Function => "function",
-            Self::Class => "class",
-            Self::Struct => "struct",
-            Self::Enum => "enum",
-            Self::Trait => "trait",
-            Self::Interface => "interface",
-            Self::TypeAlias => "type_alias",
-            Self::Module => "module",
-            Self::Constant => "constant",
-            Self::Method => "method",
-            Self::Variable => "variable",
-            Self::Property => "property",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]

@@ -130,9 +130,18 @@ pub(crate) fn attach_source_provenance(
 /// a timestamp-only reindex does not invalidate an unchanged lattice.
 pub fn lattice_readiness(index: &RepoIndex, repo_root: &Path) -> Value {
     let path = lattice_path(repo_root);
+    let artifact = read_lattice(&path);
+    lattice_readiness_for(index, repo_root, artifact.as_ref().map(Option::as_ref))
+}
+
+pub(crate) fn lattice_readiness_for(
+    index: &RepoIndex,
+    repo_root: &Path,
+    artifact: Result<Option<&LatticeArtifact>, &anyhow::Error>,
+) -> Value {
     let mut result = json!({
         "state": "missing",
-        "artifact_path": path,
+        "artifact_path": lattice_path(repo_root),
         "reason": "No persisted concept lattice; export formal-context to build it.",
         "rebuild_required": true,
         "current_indexed_at": index.indexed_at,
@@ -164,30 +173,15 @@ pub fn lattice_readiness(index: &RepoIndex, repo_root: &Path) -> Value {
         });
         return result;
     }
-    let raw = match fs::read(&path) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return result,
+    let artifact = match artifact {
+        Ok(Some(artifact)) => artifact,
+        Ok(None) => return result,
         Err(error) => {
-            set_state(
-                &mut result,
-                "invalid",
-                format!("Cannot read lattice artifact: {error}"),
-            );
+            set_state(&mut result, "invalid", format!("{error:#}"));
             return result;
         }
     };
-    let artifact: LatticeArtifact = match serde_json::from_slice(&raw) {
-        Ok(artifact) => artifact,
-        Err(error) => {
-            set_state(
-                &mut result,
-                "invalid",
-                format!("Cannot parse lattice artifact: {error}"),
-            );
-            return result;
-        }
-    };
-    if artifact.schema != LATTICE_SCHEMA {
+    if !artifact.has_supported_schema() {
         set_state(
             &mut result,
             "invalid",
@@ -195,7 +189,7 @@ pub fn lattice_readiness(index: &RepoIndex, repo_root: &Path) -> Value {
         );
         return result;
     }
-    let Some(provenance) = artifact.provenance else {
+    let Some(provenance) = &artifact.provenance else {
         set_state(
             &mut result,
             "unverified",
@@ -301,11 +295,7 @@ pub fn owl_path(repo_root: &Path) -> PathBuf {
     crate::export::default_formal_context_output_dir(repo_root).join("induced.ttl")
 }
 
-/// Induce the structural lattice from incidence pairs via the pre-built
-/// `fca_fast` parser wheel (`crate::fca`).
-///
-/// The exponential concept enumeration runs inside the wheel; leio-code only
-/// reshapes the wheel's concepts + cover links into the persisted artifact.
+/// Induce the structural lattice from incidence pairs and record its inputs.
 pub fn induce_from_pairs(pairs: &[(String, String)]) -> Result<LatticeArtifact> {
     let mut artifact = if pairs.is_empty() {
         empty_artifact()
@@ -317,7 +307,7 @@ pub fn induce_from_pairs(pairs: &[(String, String)]) -> Result<LatticeArtifact> 
     Ok(artifact)
 }
 
-/// Build the persisted artifact from an induced wheel lattice.
+/// Build the persisted artifact from concepts and cover links.
 fn build_artifact(induced: InducedLattice) -> Result<LatticeArtifact> {
     let opts = MembershipOptions::default();
     let total_objects = induced.object_count;
@@ -455,18 +445,32 @@ pub fn write_artifacts(dir: &Path, artifact: &LatticeArtifact) -> Result<(PathBu
     Ok((lattice, owl))
 }
 
-/// Load a previously written lattice, if present.
+impl LatticeArtifact {
+    pub(crate) fn has_supported_schema(&self) -> bool {
+        self.schema == LATTICE_SCHEMA
+    }
+}
+
+pub(crate) fn read_lattice(path: &Path) -> Result<Option<LatticeArtifact>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Cannot read lattice artifact {}", path.display()));
+        }
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .with_context(|| format!("Cannot parse lattice artifact {}", path.display()))
+}
+
+/// Load a previously written lattice, if present and supported.
 pub fn load_lattice(path: &Path) -> Result<Option<LatticeArtifact>> {
     if !path.is_file() {
         return Ok(None);
     }
-    let raw = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    let artifact: LatticeArtifact =
-        serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
-    if artifact.schema != LATTICE_SCHEMA {
-        return Ok(None);
-    }
-    Ok(Some(artifact))
+    Ok(read_lattice(path)?.filter(LatticeArtifact::has_supported_schema))
 }
 
 /// Load a previously written lattice, if present, without inducing one.
@@ -548,10 +552,11 @@ pub fn ensure_lattice(index: &RepoIndex, repo_root: &Path) -> Result<LatticeArti
     if let Some(existing) = try_load_lattice(repo_root)? {
         return Ok(existing);
     }
-    let pairs = crate::export::structural_fca_pairs_at(index, repo_root);
+    let sections = crate::knowledge::wiki_section_incidences(repo_root);
+    let pairs = crate::export::structural_fca_pairs(index, &sections);
     let mut artifact = try_induce_from_pairs(&pairs)?;
     attach_source_provenance(&mut artifact, index, repo_root);
-    attach_heading_functor(&mut artifact, repo_root);
+    apply_heading_functor(&mut artifact, &sections);
     let dir = crate::export::default_formal_context_output_dir(repo_root);
     write_artifacts(&dir, &artifact)?;
     Ok(artifact)
@@ -1200,10 +1205,6 @@ mod tests {
 
     #[test]
     fn structural_export_stamps_readiness_provenance() {
-        if !crate::fca::wheel_available() {
-            eprintln!("skipped: no fca wheel available");
-            return;
-        }
         let dir = tempfile::tempdir().expect("tmpdir");
         let index = readiness_index(dir.path());
         crate::export::export_formal_context(
@@ -1241,15 +1242,6 @@ mod tests {
         );
     }
 
-    /// Lattice tests need the pre-built wheel; skip (not fail) without it.
-    fn induce_or_skip(pairs: &[(String, String)]) -> Option<LatticeArtifact> {
-        if !crate::fca::wheel_available() {
-            eprintln!("skipped: no fca wheel available");
-            return None;
-        }
-        Some(induce_from_pairs(pairs).expect("wheel induction"))
-    }
-
     #[test]
     fn induce_builds_cover_and_coherent_functor() {
         let pairs = vec![
@@ -1259,9 +1251,7 @@ mod tests {
             ("file:b.rs".into(), "root:src".into()),
             ("file:c.rs".into(), "root:docs".into()),
         ];
-        let Some(artifact) = induce_or_skip(&pairs) else {
-            return;
-        };
+        let artifact = induce_from_pairs(&pairs).expect("induce lattice");
         assert!(!artifact.concepts.is_empty());
         assert!((artifact.functor.coherence - 1.0).abs() < f32::EPSILON);
         let owl = render_owl(&artifact);
@@ -1271,10 +1261,6 @@ mod tests {
 
     #[test]
     fn try_induce_on_demand_limits_refuse_oversized_and_pass_small() {
-        if !crate::fca::wheel_available() {
-            eprintln!("skipped: no fca wheel available");
-            return;
-        }
         unsafe {
             std::env::set_var("LEIO_LATTICE_MAX_ON_DEMAND_OBJECTS", "3");
             std::env::set_var("LEIO_LATTICE_MAX_ON_DEMAND_PAIRS", "10");
@@ -1317,9 +1303,7 @@ mod tests {
             ("file:b.rs".into(), "readsEnv:KEY".into()),
             ("file:c.rs".into(), "root:docs".into()),
         ];
-        let Some(artifact) = induce_or_skip(&pairs) else {
-            return;
-        };
+        let artifact = induce_from_pairs(&pairs).expect("induce lattice");
         let start_id = artifact
             .memberships
             .get("file:a.rs")
@@ -1402,9 +1386,7 @@ mod tests {
                 "hasSection:Knowledge wiki".into(),
             ),
         ];
-        let Some(artifact) = induce_or_skip(&pairs) else {
-            return;
-        };
+        let artifact = induce_from_pairs(&pairs).expect("induce lattice");
         assert!(
             artifact
                 .memberships
@@ -1441,9 +1423,7 @@ mod tests {
             // (skipped by MembershipOptions::skip_universal_top).
             ("file:other.rs".into(), "kind:file".into()),
         ];
-        let Some(mut artifact) = induce_or_skip(&pairs) else {
-            return;
-        };
+        let mut artifact = induce_from_pairs(&pairs).expect("induce lattice");
         apply_heading_functor(&mut artifact, &[parent, child]);
         assert_eq!(artifact.heading_category.morphisms.len(), 1);
         assert_eq!(artifact.heading_category.morphisms[0].label, "subClassOf");

@@ -26,8 +26,45 @@ export function createPkcePair({ verifierBytes = 32 } = {}) {
   };
 }
 
+function checkedUrl(value) {
+  const url = new URL(value);
+  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  if (url.username || url.password || url.hash || url.search ||
+      (url.protocol !== "https:" && !(loopback && url.protocol === "http:"))) {
+    throw new Error("Expected an HTTPS endpoint or local development URL");
+  }
+  return url;
+}
+
+// The helper uses a pre-registered Keycloak client. Check its issuer and
+// advertised endpoints before opening the browser or accepting a code.
+export async function loadIssuer(issuer, fetchImpl = fetch) {
+  const url = checkedUrl(issuer);
+  url.pathname = url.pathname.replace(/\/$/, "") + "/.well-known/openid-configuration";
+  const response = await fetchImpl(url, {
+    headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) throw new Error("Keycloak discovery failed");
+  const metadata = await response.json();
+  if (metadata.issuer !== issuer ||
+      metadata.authorization_endpoint !== buildAuthorizationEndpoint(issuer) ||
+      metadata.token_endpoint !== buildTokenEndpoint(issuer) ||
+      !metadata.code_challenge_methods_supported?.includes("S256")) {
+    throw new Error("Keycloak issuer, endpoints or S256 metadata mismatch");
+  }
+  return { issuer, requireIssuer: metadata.authorization_response_iss_parameter_supported === true };
+}
+
+export function verifyIssuer(params, { issuer, requireIssuer }) {
+  const values = params.getAll("iss");
+  if (values.length === 0 && !requireIssuer) return;
+  if (values.length !== 1 || values[0] !== issuer) {
+    throw new Error("Invalid or missing authorization response issuer");
+  }
+}
+
 export function buildAuthorizationEndpoint(issuerUrl) {
-  const issuer = new URL(issuerUrl);
+  const issuer = checkedUrl(issuerUrl);
   const pathname = issuer.pathname.replace(/\/$/, "");
   return new URL(
     `${pathname}/protocol/openid-connect/auth`,
@@ -36,7 +73,7 @@ export function buildAuthorizationEndpoint(issuerUrl) {
 }
 
 export function buildTokenEndpoint(issuerUrl) {
-  const issuer = new URL(issuerUrl);
+  const issuer = checkedUrl(issuerUrl);
   const pathname = issuer.pathname.replace(/\/$/, "");
   return new URL(
     `${pathname}/protocol/openid-connect/token`,
@@ -79,9 +116,8 @@ export function buildPkceAuthorizationUrl({
   if (prompt) {
     url.searchParams.set("prompt", prompt);
   }
-  if (resource) {
-    url.searchParams.set("resource", resource);
-  }
+  if (code_challenge_method !== "S256") throw new Error("PKCE requires S256");
+  url.searchParams.set("resource", checkedUrl(resource).href);
 
   return {
     authorization_url: url.href,
@@ -98,6 +134,7 @@ export async function exchangeAuthorizationCode({
   redirectUri,
   code,
   codeVerifier,
+  resource,
 }) {
   const tokenEndpoint = buildTokenEndpoint(issuerUrl);
   const body = new URLSearchParams({
@@ -106,6 +143,7 @@ export async function exchangeAuthorizationCode({
     redirect_uri: redirectUri,
     code,
     code_verifier: codeVerifier,
+    resource: checkedUrl(resource).href,
   });
 
   if (clientSecret) {
@@ -114,6 +152,8 @@ export async function exchangeAuthorizationCode({
 
   const response = await fetch(tokenEndpoint, {
     method: "POST",
+    redirect: "error",
+    signal: AbortSignal.timeout(15000),
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body,
   });
@@ -121,7 +161,7 @@ export async function exchangeAuthorizationCode({
   const text = await response.text();
   if (!response.ok) {
     throw new Error(
-      `Token exchange failed: ${response.status} ${response.statusText} ${text}`,
+      "Token exchange failed, HTTP " + response.status,
     );
   }
 

@@ -25,12 +25,23 @@ SERVER_FILES = (
     "index.js",
     "compact.js",
     "orientation.js",
+    "query-input.js",
+    "cli-process.js",
     "envelope.js",
     "guide.js",
     "workflow.js",
     "harness-tasks.js",
     "harness-review.js",
     "mcp-spec-2025-11-25.js",
+    "wire-2026.js",
+    "review-completion.js",
+    "tool-interaction.js",
+    "index-resources.js",
+    "app-ui.js",
+    "app-view.js",
+    "app-results.js",
+    "app-view.css",
+    "evidence.html",
     "output-schemas.js",
     "install-root.js",
     "resolve-binary.js",
@@ -42,21 +53,23 @@ SERVER_FILES = (
 
 def server_modules() -> Path:
     cached = DIST / "server-modules"
-    marker = cached / "node_modules" / "zod" / "package.json"
+    modules = cached / "node_modules"
+    required = ("zod", "@modelcontextprotocol/sdk", "@modelcontextprotocol/server", "@modelcontextprotocol/ext-apps")
     lock = cached / "package-lock.json"
-    if marker.is_file() and lock.is_file() and lock.read_bytes() == (ROOT / "mcp" / lock.name).read_bytes():
-        return cached / "node_modules"
+    if (lock.is_file() and lock.read_bytes() == (ROOT / "mcp" / lock.name).read_bytes()
+            and all((modules / name / "package.json").is_file() for name in required)):
+        return modules
     if cached.exists():
         shutil.rmtree(cached)
     cached.mkdir(parents=True)
     for name in ("package.json", "package-lock.json"):
         shutil.copy2(ROOT / "mcp" / name, cached / name)
     subprocess.run(
-        ["npm", "ci", "--omit=dev", "--ignore-scripts"],
+        ["npm", "ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"],
         cwd=cached,
         check=True,
     )
-    return cached / "node_modules"
+    return modules
 
 
 def stage_server(dest: Path, *, with_modules: bool = False) -> None:
@@ -80,21 +93,25 @@ REPO = "josaum/leio-code"
 
 PLATFORMS = (
     {
+        "node_platform": "darwin-arm64",
         "code": "leio-code-darwin-arm64",
         "harness": "leio-code-darwin-arm64-harness",
         "tag": "py3-none-macosx_11_0_arm64",
     },
     {
+        "node_platform": "darwin-x64",
         "code": "leio-code-darwin-amd64",
         "harness": "leio-code-darwin-amd64-harness",
         "tag": "py3-none-macosx_11_0_x86_64",
     },
     {
+        "node_platform": "linux-x64",
         "code": "leio-code-linux-amd64",
         "harness": "leio-code-linux-amd64-harness",
         "tag": "py3-none-manylinux_2_34_x86_64",
     },
     {
+        "node_platform": "win32-x64",
         "code": "leio-code-windows-amd64.exe",
         "harness": "leio-code-windows-amd64-harness.exe",
         "tag": "py3-none-win_amd64",

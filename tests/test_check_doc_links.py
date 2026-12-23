@@ -120,6 +120,20 @@ class CheckDocLinksTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, msg=result.stderr)
             self.assertIn("(1 markdown files)", result.stdout)
 
+    def test_linked_checkout_is_checked_only_when_selected_as_root(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "README.md").write_text("# Root\n", encoding="utf-8")
+            nested = root / ".worktrees" / "branch"
+            nested.mkdir(parents=True)
+            (nested / "README.md").write_text("[broken](missing.md)\n", encoding="utf-8")
+            self.assertNotEqual(self.run_check(root).returncode, 0)
+            (nested / ".git").write_text("gitdir: ../../.git/worktrees/branch\n", encoding="utf-8")
+            result = self.run_check(root)
+            self.assertEqual(result.returncode, 0, msg=result.stderr)
+            self.assertIn("(1 markdown files)", result.stdout)
+            self.assertNotEqual(self.run_check(nested).returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

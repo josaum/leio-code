@@ -27,6 +27,7 @@ DST_DIR="${CLAUDE_PLUGIN_DATA}/mcp"
 mkdir -p "${DST_DIR}"
 
 cp "${SRC_DIR}"/*.js "${DST_DIR}/"
+cp "${SRC_DIR}/app-view.css" "${SRC_DIR}/evidence.html" "${DST_DIR}/"
 for mjs in "${SRC_DIR}"/*.mjs; do
   [[ -f "${mjs}" ]] && cp "${mjs}" "${DST_DIR}/"
 done
@@ -41,6 +42,8 @@ fi
 
 if ! diff -q "${SRC_DIR}/package.json" "${DST_DIR}/package.json" >/dev/null 2>&1 \
   || [[ ! -d "${DST_DIR}/node_modules/@modelcontextprotocol/sdk" ]] \
+  || [[ ! -d "${DST_DIR}/node_modules/@modelcontextprotocol/server" ]] \
+  || [[ ! -d "${DST_DIR}/node_modules/@modelcontextprotocol/ext-apps" ]] \
   || [[ ! -d "${DST_DIR}/node_modules/zod" ]]; then
   cp "${SRC_DIR}/package.json" "${DST_DIR}/package.json"
   rm -rf "${DST_DIR}/node_modules"

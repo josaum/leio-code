@@ -12,25 +12,15 @@
 //!   import edges with unique-symbol resolution
 //! - `dead-code` — symbols with zero callers (size-bounded heuristic)
 //!
-//! Hot path reads the JSON `query-cache.json` directly. When the cache is
-//! missing or stale (see [`code_graph_refresh_reason`]) the module falls back
-//! to loading the N-Quads into an in-memory Oxigraph store and answering via
-//! SPARQL. Cache-first keeps the agent loop fast. The Oxigraph fallback for
-//! `importers-of` matches exact `importsPath` only; specifier, imported name,
-//! and file path lookup need the query cache.
+//! Structural queries use a versioned query cache derived from the source
+//! index. Missing, stale, or unreadable artifacts are regenerated before a
+//! query is answered. The same build also emits the N-Quads export.
 
 use std::collections::BTreeSet;
-use std::fs::File;
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::knowledge_graph::SparqlQueryExt;
 use anyhow::{Context, Result};
-use oxigraph::io::RdfFormat;
-use oxigraph::model::Term;
-use oxigraph::sparql::QueryResults;
-use oxigraph::store::Store;
 use serde_json::json;
 
 use crate::code_graph::{
@@ -45,17 +35,6 @@ use crate::import_lookup::{
     needle_is_dotted_module, needle_looks_like_path,
 };
 use crate::model::{EvidenceItem, QueryEnvelope, RepoIndex};
-
-const PROV_NS: &str = "http://www.w3.org/ns/prov#";
-
-/// RDF vocabulary prefix used by Oxigraph SPARQL fallbacks.
-///
-/// Honors `LEIO_CODE_RDF_NAMESPACE`. Config `[rdf] namespace` is applied at
-/// export time via [`crate::config::code_rdf_namespace`]; SPARQL must match
-/// the exported graph, so the env-or-default resolver is used here.
-fn active_code_ns() -> String {
-    crate::config::code_rdf_namespace_from_env()
-}
 
 #[derive(Debug, Clone, Copy)]
 pub enum GraphDirection {
@@ -72,8 +51,9 @@ impl GraphDirection {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 struct ResolvedSymbol {
+    #[serde(rename = "symbol")]
     iri: String,
     name: String,
     qual_name: String,
@@ -91,8 +71,9 @@ struct GraphNeighbor {
     line: Option<usize>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 struct ResolvedFile {
+    #[serde(rename = "file")]
     iri: String,
     path: String,
     language: String,
@@ -134,6 +115,45 @@ fn is_callable_kind(kind: &str) -> bool {
     matches!(kind, "function" | "method" | "class" | "interface")
 }
 
+fn unresolved_graph_query(
+    target: &str,
+    needle: &str,
+    candidates: &[impl serde::Serialize],
+    evidence: Vec<EvidenceItem>,
+    warnings: Vec<String>,
+    started: Instant,
+) -> QueryEnvelope {
+    let (summary, confidence) = if candidates.is_empty() {
+        (
+            format!("{target} `{needle}` not found in current code graph"),
+            0.0,
+        )
+    } else {
+        (
+            format!(
+                "{target} `{needle}` is ambiguous in current code graph ({} candidates)",
+                candidates.len()
+            ),
+            0.2,
+        )
+    };
+    QueryEnvelope {
+        schema_version: crate::model::SCHEMA_VERSION.to_string(),
+        query_id: query_id("graph"),
+        kind: "graph".to_string(),
+        summary,
+        confidence,
+        entities: candidates
+            .iter()
+            .map(|candidate| json!(candidate))
+            .collect(),
+        evidence,
+        warnings,
+        meta: None,
+        timing_ms: started.elapsed().as_millis(),
+    }
+}
+
 pub fn query_call_graph(
     index: &RepoIndex,
     root: &Path,
@@ -141,66 +161,19 @@ pub fn query_call_graph(
     needle: &str,
 ) -> Result<QueryEnvelope> {
     let started = Instant::now();
-    let (graph_path, query_cache_path, warnings) = ensure_graph_artifacts(index, root)?;
-    let cache = load_or_refresh_graph_cache(index, root, &query_cache_path)?;
-    let candidates = if let Some(cache) = &cache {
-        resolve_candidates_from_cache(cache, needle)
-    } else {
-        let store = load_graph_store(&graph_path)?;
-        resolve_candidates(&store, needle)?
-    };
-    if candidates.is_empty() {
-        return Ok(QueryEnvelope {
-            schema_version: crate::model::SCHEMA_VERSION.to_string(),
-            query_id: query_id("graph"),
-            kind: "graph".to_string(),
-            summary: format!("symbol `{}` not found in current code graph", needle),
-            confidence: 0.0,
-            entities: Vec::new(),
-            evidence: graph_artifact_evidence(&graph_path, &query_cache_path),
+    let (cache, graph_path, query_cache_path, warnings) = load_query_graph(index, root)?;
+    let candidates = resolve_candidates_from_cache(&cache, needle);
+    let [symbol] = candidates.as_slice() else {
+        return Ok(unresolved_graph_query(
+            "symbol",
+            needle,
+            &candidates,
+            graph_artifact_evidence(&graph_path, &query_cache_path),
             warnings,
-            meta: None,
-            timing_ms: started.elapsed().as_millis(),
-        });
-    }
-
-    if candidates.len() > 1 {
-        return Ok(QueryEnvelope {
-            schema_version: crate::model::SCHEMA_VERSION.to_string(),
-            query_id: query_id("graph"),
-            kind: "graph".to_string(),
-            summary: format!(
-                "symbol `{}` is ambiguous in current code graph ({} candidates)",
-                needle,
-                candidates.len()
-            ),
-            confidence: 0.2,
-            entities: candidates
-                .iter()
-                .map(|candidate| {
-                    json!({
-                        "symbol": candidate.iri,
-                        "name": candidate.name,
-                        "qual_name": candidate.qual_name,
-                        "kind": candidate.kind,
-                        "path": candidate.path,
-                    })
-                })
-                .collect(),
-            evidence: graph_artifact_evidence(&graph_path, &query_cache_path),
-            warnings,
-            meta: None,
-            timing_ms: started.elapsed().as_millis(),
-        });
-    }
-
-    let symbol = &candidates[0];
-    let neighbors = if let Some(cache) = &cache {
-        fetch_neighbors_from_cache(cache, direction, &symbol.iri)
-    } else {
-        let store = load_graph_store(&graph_path)?;
-        fetch_neighbors(&store, direction, &symbol.iri)?
+            started,
+        ));
     };
+    let neighbors = fetch_neighbors_from_cache(&cache, direction, &symbol.iri);
     let mut warnings = warnings;
     if neighbors.is_empty() && !is_callable_kind(&symbol.kind) {
         warnings.push(format!(
@@ -268,66 +241,19 @@ Use `find symbol {}` for type usages, or query an associated function (e.g. `{}:
 
 pub fn query_callsites_of(index: &RepoIndex, root: &Path, needle: &str) -> Result<QueryEnvelope> {
     let started = Instant::now();
-    let (graph_path, query_cache_path, warnings) = ensure_graph_artifacts(index, root)?;
-    let cache = load_or_refresh_graph_cache(index, root, &query_cache_path)?;
-    let candidates = if let Some(cache) = &cache {
-        resolve_candidates_from_cache(cache, needle)
-    } else {
-        let store = load_graph_store(&graph_path)?;
-        resolve_candidates(&store, needle)?
-    };
-    if candidates.is_empty() {
-        return Ok(QueryEnvelope {
-            schema_version: crate::model::SCHEMA_VERSION.to_string(),
-            query_id: query_id("graph"),
-            kind: "graph".to_string(),
-            summary: format!("symbol `{}` not found in current code graph", needle),
-            confidence: 0.0,
-            entities: Vec::new(),
-            evidence: graph_artifact_evidence(&graph_path, &query_cache_path),
+    let (cache, graph_path, query_cache_path, warnings) = load_query_graph(index, root)?;
+    let candidates = resolve_candidates_from_cache(&cache, needle);
+    let [symbol] = candidates.as_slice() else {
+        return Ok(unresolved_graph_query(
+            "symbol",
+            needle,
+            &candidates,
+            graph_artifact_evidence(&graph_path, &query_cache_path),
             warnings,
-            meta: None,
-            timing_ms: started.elapsed().as_millis(),
-        });
-    }
-
-    if candidates.len() > 1 {
-        return Ok(QueryEnvelope {
-            schema_version: crate::model::SCHEMA_VERSION.to_string(),
-            query_id: query_id("graph"),
-            kind: "graph".to_string(),
-            summary: format!(
-                "symbol `{}` is ambiguous in current code graph ({} candidates)",
-                needle,
-                candidates.len()
-            ),
-            confidence: 0.2,
-            entities: candidates
-                .iter()
-                .map(|candidate| {
-                    json!({
-                        "symbol": candidate.iri,
-                        "name": candidate.name,
-                        "qual_name": candidate.qual_name,
-                        "kind": candidate.kind,
-                        "path": candidate.path,
-                    })
-                })
-                .collect(),
-            evidence: graph_artifact_evidence(&graph_path, &query_cache_path),
-            warnings,
-            meta: None,
-            timing_ms: started.elapsed().as_millis(),
-        });
-    }
-
-    let symbol = &candidates[0];
-    let callsites = if let Some(cache) = &cache {
-        fetch_callsites_from_cache(cache, &symbol.iri)
-    } else {
-        let store = load_graph_store(&graph_path)?;
-        fetch_callsites(&store, &symbol.iri)?
+            started,
+        ));
     };
+    let callsites = fetch_callsites_from_cache(&cache, &symbol.iri);
     let mut entities = vec![json!({
         "query": needle,
         "kind": "callsites-of",
@@ -383,64 +309,19 @@ pub fn query_callsites_of(index: &RepoIndex, root: &Path, needle: &str) -> Resul
 
 pub fn query_symbols_in(index: &RepoIndex, root: &Path, needle: &str) -> Result<QueryEnvelope> {
     let started = Instant::now();
-    let (graph_path, query_cache_path, warnings) = ensure_graph_artifacts(index, root)?;
-    let cache = load_or_refresh_graph_cache(index, root, &query_cache_path)?;
-    let files = if let Some(cache) = &cache {
-        resolve_files_from_cache(cache, needle)
-    } else {
-        let store = load_graph_store(&graph_path)?;
-        resolve_files(&store, needle)?
-    };
-    if files.is_empty() {
-        return Ok(QueryEnvelope {
-            schema_version: crate::model::SCHEMA_VERSION.to_string(),
-            query_id: query_id("graph"),
-            kind: "graph".to_string(),
-            summary: format!("file `{}` not found in current code graph", needle),
-            confidence: 0.0,
-            entities: Vec::new(),
-            evidence: graph_artifact_evidence(&graph_path, &query_cache_path),
+    let (cache, graph_path, query_cache_path, warnings) = load_query_graph(index, root)?;
+    let files = resolve_files_from_cache(&cache, needle);
+    let [file] = files.as_slice() else {
+        return Ok(unresolved_graph_query(
+            "file",
+            needle,
+            &files,
+            graph_artifact_evidence(&graph_path, &query_cache_path),
             warnings,
-            meta: None,
-            timing_ms: started.elapsed().as_millis(),
-        });
-    }
-
-    if files.len() > 1 {
-        return Ok(QueryEnvelope {
-            schema_version: crate::model::SCHEMA_VERSION.to_string(),
-            query_id: query_id("graph"),
-            kind: "graph".to_string(),
-            summary: format!(
-                "file `{}` is ambiguous in current code graph ({} candidates)",
-                needle,
-                files.len()
-            ),
-            confidence: 0.2,
-            entities: files
-                .iter()
-                .map(|file| {
-                    json!({
-                        "file": file.iri,
-                        "path": file.path,
-                        "language": file.language,
-                    })
-                })
-                .collect(),
-            evidence: graph_artifact_evidence(&graph_path, &query_cache_path),
-            warnings,
-            meta: None,
-            timing_ms: started.elapsed().as_millis(),
-        });
-    }
-
-    let file = &files[0];
-    let symbols = if let Some(cache) = &cache {
-        fetch_symbols_in_file_from_cache(cache, &file.iri)
-    } else {
-        let store = load_graph_store(&graph_path)?;
-        fetch_symbols_in_file(&store, &file.iri)?
+            started,
+        ));
     };
+    let symbols = fetch_symbols_in_file_from_cache(&cache, &file.iri);
     let mut entities = vec![json!({
         "query": needle,
         "kind": "symbols-in",
@@ -506,64 +387,19 @@ fn query_imports_in_internal(
     resolved: bool,
 ) -> Result<QueryEnvelope> {
     let started = Instant::now();
-    let (graph_path, query_cache_path, warnings) = ensure_graph_artifacts(index, root)?;
-    let cache = load_or_refresh_graph_cache(index, root, &query_cache_path)?;
-    let files = if let Some(cache) = &cache {
-        resolve_files_from_cache(cache, needle)
-    } else {
-        let store = load_graph_store(&graph_path)?;
-        resolve_files(&store, needle)?
-    };
-    if files.is_empty() {
-        return Ok(QueryEnvelope {
-            schema_version: crate::model::SCHEMA_VERSION.to_string(),
-            query_id: query_id("graph"),
-            kind: "graph".to_string(),
-            summary: format!("file `{}` not found in current code graph", needle),
-            confidence: 0.0,
-            entities: Vec::new(),
-            evidence: graph_artifact_evidence(&graph_path, &query_cache_path),
+    let (cache, graph_path, query_cache_path, warnings) = load_query_graph(index, root)?;
+    let files = resolve_files_from_cache(&cache, needle);
+    let [file] = files.as_slice() else {
+        return Ok(unresolved_graph_query(
+            "file",
+            needle,
+            &files,
+            graph_artifact_evidence(&graph_path, &query_cache_path),
             warnings,
-            meta: None,
-            timing_ms: started.elapsed().as_millis(),
-        });
-    }
-
-    if files.len() > 1 {
-        return Ok(QueryEnvelope {
-            schema_version: crate::model::SCHEMA_VERSION.to_string(),
-            query_id: query_id("graph"),
-            kind: "graph".to_string(),
-            summary: format!(
-                "file `{}` is ambiguous in current code graph ({} candidates)",
-                needle,
-                files.len()
-            ),
-            confidence: 0.2,
-            entities: files
-                .iter()
-                .map(|file| {
-                    json!({
-                        "file": file.iri,
-                        "path": file.path,
-                        "language": file.language,
-                    })
-                })
-                .collect(),
-            evidence: graph_artifact_evidence(&graph_path, &query_cache_path),
-            warnings,
-            meta: None,
-            timing_ms: started.elapsed().as_millis(),
-        });
-    }
-
-    let file = &files[0];
-    let imports = if let Some(cache) = &cache {
-        fetch_imports_in_file_from_cache(cache, &file.iri)
-    } else {
-        let store = load_graph_store(&graph_path)?;
-        fetch_imports_in_file(&store, &file.iri)?
+            started,
+        ));
     };
+    let imports = fetch_imports_in_file_from_cache(&cache, &file.iri);
 
     let mut entities = vec![json!({
         "query": needle,
@@ -643,25 +479,7 @@ pub fn query_importers_of(index: &RepoIndex, root: &Path, needle: &str) -> Resul
 /// mis-flagged as orphans.
 pub fn query_dead_code(index: &RepoIndex, root: &Path, threshold: usize) -> Result<QueryEnvelope> {
     let started = Instant::now();
-    let (graph_path, query_cache_path, warnings) = ensure_graph_artifacts(index, root)?;
-    let cache = match load_or_refresh_graph_cache(index, root, &query_cache_path)? {
-        Some(cache) => cache,
-        None => {
-            return Ok(QueryEnvelope {
-                schema_version: crate::model::SCHEMA_VERSION.to_string(),
-                query_id: query_id("graph"),
-                kind: "graph".to_string(),
-                summary: "code graph query cache unavailable; cannot enumerate dead code"
-                    .to_string(),
-                confidence: 0.0,
-                entities: Vec::new(),
-                evidence: graph_artifact_evidence(&graph_path, &query_cache_path),
-                warnings,
-                meta: None,
-                timing_ms: started.elapsed().as_millis(),
-            });
-        }
-    };
+    let (cache, graph_path, query_cache_path, warnings) = load_query_graph(index, root)?;
 
     let mut findings: Vec<DeadCodeFinding> = Vec::new();
     let mut skipped = 0usize;
@@ -943,34 +761,15 @@ fn query_importers_of_internal(
     resolved: bool,
 ) -> Result<QueryEnvelope> {
     let started = Instant::now();
-    let (graph_path, query_cache_path, mut warnings) = ensure_graph_artifacts(index, root)?;
-    let cache = load_or_refresh_graph_cache(index, root, &query_cache_path)?;
-    let mut match_kind = if resolved {
-        "canonical-file"
+    let (cache, graph_path, query_cache_path, warnings) = load_query_graph(index, root)?;
+    let (importers, match_kind) = if resolved {
+        let hits = resolve_files_from_cache(&cache, needle)
+            .into_iter()
+            .flat_map(|file| fetch_importers_for_target_path_from_cache(&cache, &file.path))
+            .collect();
+        (hits, "canonical-file")
     } else {
-        "import-lookup"
-    };
-    let importers = if resolved {
-        if let Some(cache) = &cache {
-            resolve_files_from_cache(cache, needle)
-                .into_iter()
-                .flat_map(|file| fetch_importers_for_target_path_from_cache(cache, &file.path))
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        }
-    } else if let Some(cache) = &cache {
-        let (hits, kind) = fetch_importers_from_cache(cache, needle);
-        match_kind = kind;
-        hits
-    } else {
-        warnings.push(
-            "Oxigraph fallback matches exact importsPath only; specifier, imported name, and file path lookup need the query cache"
-                .to_string(),
-        );
-        match_kind = "raw-import";
-        let store = load_graph_store(&graph_path)?;
-        fetch_importers(&store, needle)?
+        fetch_importers_from_cache(&cache, needle)
     };
 
     let mut entities = vec![json!({
@@ -1024,42 +823,32 @@ fn query_importers_of_internal(
     })
 }
 
-fn ensure_graph_artifacts(
+fn load_query_graph(
     index: &RepoIndex,
     root: &Path,
-) -> Result<(PathBuf, PathBuf, Vec<String>)> {
+) -> Result<(CodeGraphQueryCache, PathBuf, PathBuf, Vec<String>)> {
     let output_dir = default_code_graph_output_dir(root);
     let graph_path = output_dir.join("graph.nq");
+    let cache_path = default_code_graph_cache_path(&output_dir);
     let manifest_path = default_code_graph_manifest_path(&output_dir);
-    let query_cache_path = default_code_graph_cache_path(&output_dir);
-    let mut warnings = Vec::new();
 
-    let refresh_reason =
-        if !graph_path.exists() || !query_cache_path.exists() || !manifest_path.exists() {
-            Some("code graph artifacts missing".to_string())
-        } else {
-            code_graph_refresh_reason(index, &output_dir)
-        };
-
-    if let Some(reason) = refresh_reason {
-        export_code_graph(index, root, &output_dir)?;
-        warnings.push(format!(
-            "code graph artifacts refreshed; generated fresh export ({reason})"
-        ));
-    }
-
-    Ok((graph_path, query_cache_path, warnings))
-}
-
-fn load_graph_store(graph_path: &Path) -> Result<Store> {
-    let file = File::open(graph_path)
-        .with_context(|| format!("failed to open {}", graph_path.display()))?;
-    let reader = BufReader::new(file);
-    let store = Store::new().context("failed to create Oxigraph store")?;
-    store
-        .load_from_reader(RdfFormat::NQuads, reader)
-        .with_context(|| format!("failed to load N-Quads from {}", graph_path.display()))?;
-    Ok(store)
+    let reason = if !graph_path.is_file() || !cache_path.is_file() || !manifest_path.is_file() {
+        "code graph artifacts missing".to_owned()
+    } else if let Some(reason) = code_graph_refresh_reason(index, &output_dir) {
+        reason
+    } else {
+        match load_graph_cache(&cache_path) {
+            Ok(cache) => return Ok((cache, graph_path, cache_path, Vec::new())),
+            Err(error) => format!("{error:#}"),
+        }
+    };
+    export_code_graph(index, root, &output_dir)?;
+    let cache =
+        load_graph_cache(&cache_path).context("cannot load rebuilt code graph query cache")?;
+    let warnings = vec![format!(
+        "code graph artifacts refreshed; generated fresh export ({reason})"
+    )];
+    Ok((cache, graph_path, cache_path, warnings))
 }
 
 fn load_graph_cache(cache_path: &Path) -> Result<CodeGraphQueryCache> {
@@ -1172,55 +961,6 @@ pub fn symbol_call_neighbors_from_cache(
     (callers, callees)
 }
 
-fn load_or_refresh_graph_cache(
-    index: &RepoIndex,
-    root: &Path,
-    query_cache_path: &Path,
-) -> Result<Option<CodeGraphQueryCache>> {
-    match load_graph_cache(query_cache_path) {
-        Ok(cache) => Ok(Some(cache)),
-        Err(_) => {
-            let output_dir = default_code_graph_output_dir(root);
-            export_code_graph(index, root, &output_dir)?;
-            Ok(load_graph_cache(query_cache_path).ok())
-        }
-    }
-}
-
-fn resolve_candidates(store: &Store, needle: &str) -> Result<Vec<ResolvedSymbol>> {
-    if needle.starts_with("urn:") {
-        return resolve_by_iri(store, needle);
-    }
-    let ns = active_code_ns();
-    let quoted = sparql_string(needle);
-    let query = format!(
-        r#"
-PREFIX code: <{ns}>
-PREFIX prov: <{PROV_NS}>
-SELECT DISTINCT ?symbol ?name ?qualName ?kind ?path WHERE {{
-  GRAPH ?g {{
-    ?symbol a code:Symbol ;
-            code:name ?name ;
-            code:qualName ?qualName ;
-            code:symbolKind ?kind .
-    FILTER(?name = "{quoted}" || ?qualName = "{quoted}")
-    OPTIONAL {{
-      ?occ prov:specializationOf ?symbol ;
-           code:definedIn ?file .
-      ?file code:path ?path .
-    }}
-  }}
-}}
-ORDER BY ?qualName ?path
-"#
-    );
-    collect_symbols(
-        store
-            .sparql_query(&query)
-            .context("failed to query candidate symbols")?,
-    )
-}
-
 fn resolve_candidates_from_cache(cache: &CodeGraphQueryCache, needle: &str) -> Vec<ResolvedSymbol> {
     if needle.starts_with("urn:") {
         return cache
@@ -1260,214 +1000,37 @@ fn resolve_candidates_from_cache(cache: &CodeGraphQueryCache, needle: &str) -> V
     out
 }
 
-fn resolve_by_iri(store: &Store, iri: &str) -> Result<Vec<ResolvedSymbol>> {
-    let ns = active_code_ns();
-    let query = format!(
-        r#"
-PREFIX code: <{ns}>
-PREFIX prov: <{PROV_NS}>
-SELECT DISTINCT ?symbol ?name ?qualName ?kind ?path WHERE {{
-  GRAPH ?g {{
-    VALUES ?symbol {{ <{iri}> }}
-    ?symbol a code:Symbol ;
-            code:name ?name ;
-            code:qualName ?qualName ;
-            code:symbolKind ?kind .
-    OPTIONAL {{
-      ?occ prov:specializationOf ?symbol ;
-           code:definedIn ?file .
-      ?file code:path ?path .
-    }}
-  }}
-}}
-"#
-    );
-    collect_symbols(
-        store
-            .sparql_query(&query)
-            .context("failed to resolve symbol by iri")?,
-    )
-}
-
-fn collect_symbols(results: QueryResults) -> Result<Vec<ResolvedSymbol>> {
-    let mut out = Vec::new();
-    if let QueryResults::Solutions(solutions) = results {
-        let mut seen = BTreeSet::new();
-        for solution in solutions {
-            let solution = solution.context("failed to read SPARQL solution")?;
-            let Some(Term::NamedNode(symbol)) = solution.get("symbol") else {
-                continue;
-            };
-            if !seen.insert(symbol.as_str().to_string()) {
-                continue;
-            }
-            out.push(ResolvedSymbol {
-                iri: symbol.as_str().to_string(),
-                name: term_value(solution.get("name")),
-                qual_name: term_value(solution.get("qualName")),
-                kind: term_value(solution.get("kind")),
-                path: term_value(solution.get("path")),
-            });
-        }
-    }
-    Ok(out)
-}
-
-fn resolve_files(store: &Store, needle: &str) -> Result<Vec<ResolvedFile>> {
-    let ns = active_code_ns();
-    let quoted = sparql_string(&crate::checkout::slash_repo_path(needle));
-    let query = format!(
-        r#"
-PREFIX code: <{ns}>
-SELECT DISTINCT ?file ?path ?language WHERE {{
-  GRAPH ?g {{
-    ?file a code:File ;
-          code:path ?path ;
-          code:language ?language .
-    FILTER(?path = "{quoted}" || STRENDS(?path, "{quoted}"))
-  }}
-}}
-ORDER BY ?path
-"#
-    );
-
-    let mut out = Vec::new();
-    if let QueryResults::Solutions(solutions) = store
-        .sparql_query(&query)
-        .context("failed to resolve file candidates")?
-    {
-        let mut seen = BTreeSet::new();
-        for solution in solutions {
-            let solution = solution.context("failed to read file solution")?;
-            let Some(Term::NamedNode(file)) = solution.get("file") else {
-                continue;
-            };
-            if !seen.insert(file.as_str().to_string()) {
-                continue;
-            }
-            out.push(ResolvedFile {
-                iri: file.as_str().to_string(),
-                path: term_value(solution.get("path")),
-                language: term_value(solution.get("language")),
-            });
-        }
-    }
-    Ok(out)
-}
-
 fn resolve_files_from_cache(cache: &CodeGraphQueryCache, needle: &str) -> Vec<ResolvedFile> {
     let needle = crate::checkout::slash_repo_path(needle);
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for (path, file_iris) in &cache.file_lookup_path {
-        if !path.ends_with(needle.as_ref()) {
-            continue;
-        }
-        for iri in file_iris {
-            if !seen.insert(iri.clone()) {
-                continue;
-            }
-            if let Some(file) = cache.files.get(iri) {
-                out.push(ResolvedFile {
-                    iri: file.iri.clone(),
-                    path: file.path.clone(),
-                    language: file.language.clone(),
-                });
+    let components: Vec<_> = needle
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    if needle.starts_with('/') || components.is_empty() || components.contains(&"..") {
+        return Vec::new();
+    }
+    let key = components.join("/");
+    let mut iris = BTreeSet::new();
+    if let Some(exact) = cache.file_lookup_path.get(&key) {
+        iris.extend(exact);
+    } else {
+        for (path, matches) in &cache.file_lookup_path {
+            if Path::new(path).ends_with(&key) {
+                iris.extend(matches);
             }
         }
     }
+    let mut out: Vec<_> = iris
+        .into_iter()
+        .filter_map(|iri: &String| cache.files.get(iri))
+        .map(|file| ResolvedFile {
+            iri: file.iri.clone(),
+            path: file.path.clone(),
+            language: file.language.clone(),
+        })
+        .collect();
     out.sort_by(|left, right| left.path.cmp(&right.path));
     out
-}
-
-fn fetch_neighbors(
-    store: &Store,
-    direction: GraphDirection,
-    symbol_iri: &str,
-) -> Result<Vec<GraphNeighbor>> {
-    let ns = active_code_ns();
-    let query = match direction {
-        GraphDirection::CallersOf => format!(
-            r#"
-PREFIX code: <{ns}>
-PREFIX prov: <{PROV_NS}>
-SELECT DISTINCT ?neighbor ?name ?qualName ?kind ?path ?line WHERE {{
-  GRAPH ?g {{
-    {{
-      ?occ code:calls <{symbol_iri}> ;
-           prov:specializationOf ?neighbor ;
-           code:definedIn ?file .
-      ?neighbor a code:Symbol ;
-                code:name ?name ;
-                code:qualName ?qualName ;
-                code:symbolKind ?kind .
-      ?file code:path ?path .
-      OPTIONAL {{ ?occ code:startLine ?line . }}
-    }}
-    UNION
-    {{
-      ?neighbor a code:File ;
-                code:calls <{symbol_iri}> ;
-                code:path ?path .
-      BIND(?path AS ?name)
-      BIND(?path AS ?qualName)
-      BIND("file" AS ?kind)
-    }}
-  }}
-}}
-ORDER BY ?path ?line ?qualName
-"#
-        ),
-        GraphDirection::CalleesOf => format!(
-            r#"
-PREFIX code: <{ns}>
-PREFIX prov: <{PROV_NS}>
-SELECT DISTINCT ?neighbor ?name ?qualName ?kind ?path ?line WHERE {{
-  GRAPH ?g {{
-    ?sourceOcc prov:specializationOf <{symbol_iri}> ;
-               code:calls ?neighbor .
-    ?neighbor a code:Symbol ;
-              code:name ?name ;
-              code:qualName ?qualName ;
-              code:symbolKind ?kind .
-    OPTIONAL {{
-      ?neighborOcc prov:specializationOf ?neighbor ;
-                   code:definedIn ?file ;
-                   code:startLine ?line .
-      ?file code:path ?path .
-    }}
-  }}
-}}
-ORDER BY ?path ?line ?qualName
-"#
-        ),
-    };
-
-    let mut out = Vec::new();
-    if let QueryResults::Solutions(solutions) = store
-        .sparql_query(&query)
-        .context("failed to query code graph neighbors")?
-    {
-        let mut seen = BTreeSet::new();
-        for solution in solutions {
-            let solution = solution.context("failed to read graph solution")?;
-            let Some(Term::NamedNode(neighbor)) = solution.get("neighbor") else {
-                continue;
-            };
-            if !seen.insert(neighbor.as_str().to_string()) {
-                continue;
-            }
-            out.push(GraphNeighbor {
-                iri: neighbor.as_str().to_string(),
-                name: term_value(solution.get("name")),
-                qual_name: term_value(solution.get("qualName")),
-                kind: term_value(solution.get("kind")),
-                path: term_value(solution.get("path")),
-                line: term_value(solution.get("line")).parse::<usize>().ok(),
-            });
-        }
-    }
-    Ok(out)
 }
 
 fn fetch_neighbors_from_cache(
@@ -1486,74 +1049,6 @@ fn fetch_neighbors_from_cache(
         .collect()
 }
 
-fn fetch_callsites(store: &Store, symbol_iri: &str) -> Result<Vec<GraphCallsite>> {
-    let ns = active_code_ns();
-    let query = format!(
-        r#"
-PREFIX code: <{ns}>
-PREFIX prov: <{PROV_NS}>
-SELECT DISTINCT ?owner ?ownerKind ?ownerName ?ownerQualName ?path ?line ?expr WHERE {{
-  GRAPH ?g {{
-    ?owner code:calls <{symbol_iri}> ;
-           code:callsExpr ?expr .
-    OPTIONAL {{ ?owner code:startLine ?line . }}
-    OPTIONAL {{ ?owner code:path ?ownerPath . }}
-    OPTIONAL {{
-      ?owner code:definedIn ?file .
-      ?file code:path ?definedPath .
-    }}
-    BIND(COALESCE(?definedPath, ?ownerPath, "") AS ?path)
-    OPTIONAL {{
-      ?owner prov:specializationOf ?symbol .
-      ?symbol a code:Symbol ;
-              code:name ?ownerName ;
-              code:qualName ?ownerQualName ;
-              code:symbolKind ?ownerKind .
-    }}
-  }}
-}}
-ORDER BY ?path ?line ?ownerQualName ?expr
-"#
-    );
-
-    let mut out = Vec::new();
-    if let QueryResults::Solutions(solutions) = store
-        .sparql_query(&query)
-        .context("failed to query graph callsites")?
-    {
-        let mut seen = BTreeSet::new();
-        for solution in solutions {
-            let solution = solution.context("failed to read graph callsite solution")?;
-            let Some(Term::NamedNode(owner)) = solution.get("owner") else {
-                continue;
-            };
-            let line = term_value(solution.get("line")).parse::<usize>().ok();
-            let expr = term_value(solution.get("expr"));
-            let path = term_value(solution.get("path"));
-            let dedupe_key = format!(
-                "{}|{}|{}|{}",
-                owner.as_str(),
-                path,
-                line.unwrap_or_default(),
-                expr
-            );
-            if !seen.insert(dedupe_key) {
-                continue;
-            }
-            out.push(GraphCallsite {
-                owner_iri: owner.as_str().to_string(),
-                owner_kind: term_value(solution.get("ownerKind")),
-                owner_name: term_value(solution.get("ownerName")),
-                owner_qual_name: term_value(solution.get("ownerQualName")),
-                path,
-                line,
-                expr,
-            });
-        }
-    }
-    Ok(out)
-}
-
 fn fetch_callsites_from_cache(cache: &CodeGraphQueryCache, symbol_iri: &str) -> Vec<GraphCallsite> {
     cache
         .callsites_by_symbol
@@ -1562,58 +1057,6 @@ fn fetch_callsites_from_cache(cache: &CodeGraphQueryCache, symbol_iri: &str) -> 
         .flatten()
         .map(callsite_from_cache)
         .collect()
-}
-
-fn fetch_symbols_in_file(store: &Store, file_iri: &str) -> Result<Vec<GraphNeighbor>> {
-    let ns = active_code_ns();
-    let query = format!(
-        r#"
-PREFIX code: <{ns}>
-PREFIX prov: <{PROV_NS}>
-SELECT DISTINCT ?symbol ?name ?qualName ?kind ?path ?line WHERE {{
-  GRAPH ?g {{
-    <{file_iri}> code:containsSymbol ?symbol ;
-                 code:path ?path .
-    ?symbol a code:Symbol ;
-            code:name ?name ;
-            code:qualName ?qualName ;
-            code:symbolKind ?kind .
-    OPTIONAL {{
-      ?occ prov:specializationOf ?symbol ;
-           code:definedIn <{file_iri}> ;
-           code:startLine ?line .
-    }}
-  }}
-}}
-ORDER BY ?line ?qualName
-"#
-    );
-
-    let mut out = Vec::new();
-    if let QueryResults::Solutions(solutions) = store
-        .sparql_query(&query)
-        .context("failed to query file symbols")?
-    {
-        let mut seen = BTreeSet::new();
-        for solution in solutions {
-            let solution = solution.context("failed to read file symbol solution")?;
-            let Some(Term::NamedNode(symbol)) = solution.get("symbol") else {
-                continue;
-            };
-            if !seen.insert(symbol.as_str().to_string()) {
-                continue;
-            }
-            out.push(GraphNeighbor {
-                iri: symbol.as_str().to_string(),
-                name: term_value(solution.get("name")),
-                qual_name: term_value(solution.get("qualName")),
-                kind: term_value(solution.get("kind")),
-                path: term_value(solution.get("path")),
-                line: term_value(solution.get("line")).parse::<usize>().ok(),
-            });
-        }
-    }
-    Ok(out)
 }
 
 fn fetch_symbols_in_file_from_cache(
@@ -1629,47 +1072,6 @@ fn fetch_symbols_in_file_from_cache(
         .collect()
 }
 
-fn fetch_imports_in_file(store: &Store, file_iri: &str) -> Result<Vec<GraphImportDetail>> {
-    let ns = active_code_ns();
-    let query = format!(
-        r#"
-PREFIX code: <{ns}>
-SELECT DISTINCT ?raw WHERE {{
-  GRAPH ?g {{
-    <{file_iri}> code:importsPath ?raw .
-  }}
-}}
-ORDER BY ?raw
-"#
-    );
-
-    let mut out = Vec::new();
-    if let QueryResults::Solutions(solutions) = store
-        .sparql_query(&query)
-        .context("failed to query file imports")?
-    {
-        let mut seen = BTreeSet::new();
-        for solution in solutions {
-            let solution = solution.context("failed to read file import solution")?;
-            let raw = term_value(solution.get("raw"));
-            if raw.is_empty() || !seen.insert(raw.clone()) {
-                continue;
-            }
-            out.push(GraphImportDetail {
-                raw: raw.clone(),
-                syntax_kind: String::new(),
-                module_specifiers: Vec::new(),
-                imported_names: Vec::new(),
-                line: None,
-                resolution_kind: "unresolved".to_string(),
-                candidate_paths: Vec::new(),
-                candidate_symbols: Vec::new(),
-            });
-        }
-    }
-    Ok(out)
-}
-
 fn fetch_imports_in_file_from_cache(
     cache: &CodeGraphQueryCache,
     file_iri: &str,
@@ -1681,54 +1083,6 @@ fn fetch_imports_in_file_from_cache(
         .flatten()
         .map(import_detail_from_cache)
         .collect()
-}
-
-fn fetch_importers(store: &Store, needle: &str) -> Result<Vec<GraphImporter>> {
-    let ns = active_code_ns();
-    let quoted = sparql_string(needle);
-    let query = format!(
-        r#"
-PREFIX code: <{ns}>
-SELECT DISTINCT ?file ?path ?language ?raw WHERE {{
-  GRAPH ?g {{
-    ?file a code:File ;
-          code:path ?path ;
-          code:language ?language ;
-          code:importsPath ?raw .
-    FILTER(?raw = "{quoted}")
-  }}
-}}
-ORDER BY ?path
-"#
-    );
-
-    let mut out = Vec::new();
-    if let QueryResults::Solutions(solutions) = store
-        .sparql_query(&query)
-        .context("failed to query importers")?
-    {
-        let mut seen = BTreeSet::new();
-        for solution in solutions {
-            let solution = solution.context("failed to read importer solution")?;
-            let Some(Term::NamedNode(file)) = solution.get("file") else {
-                continue;
-            };
-            let raw_import = term_value(solution.get("raw"));
-            let path = term_value(solution.get("path"));
-            let dedupe_key = format!("{}|{}", file.as_str(), raw_import);
-            if !seen.insert(dedupe_key) {
-                continue;
-            }
-            out.push(GraphImporter {
-                raw_import,
-                file_iri: file.as_str().to_string(),
-                path,
-                language: term_value(solution.get("language")),
-                line: None,
-            });
-        }
-    }
-    Ok(out)
 }
 
 fn fetch_importers_from_cache(
@@ -1922,24 +1276,6 @@ fn importer_from_cache(importer: &CachedGraphImporter) -> GraphImporter {
     }
 }
 
-fn sparql_string(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
-}
-
-fn term_value(term: Option<&Term>) -> String {
-    match term {
-        Some(Term::Literal(lit)) => lit.value().to_string(),
-        Some(Term::NamedNode(node)) => node.as_str().to_string(),
-        Some(Term::BlankNode(node)) => format!("_:{}", node.as_str()),
-        _ => String::new(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2130,6 +1466,45 @@ mod tests {
                 .iter()
                 .any(|entity| entity.to_string().contains("helper"))
         );
+    }
+
+    #[test]
+    fn graph_queries_rebuild_missing_and_unreadable_cache() {
+        let root = tempfile::tempdir().expect("repository");
+        fs::write(
+            root.path().join("helper.py"),
+            "def helper():\n    return 1\n",
+        )
+        .expect("write source");
+        let index = crate::indexer::load_or_build_index(
+            root.path(),
+            &crate::indexer::default_index_path(root.path()),
+        )
+        .expect("index repository");
+        let output = default_code_graph_output_dir(root.path());
+        let cache = default_code_graph_cache_path(&output);
+        let query = || query_symbols_in(&index, root.path(), "helper.py").expect("query graph");
+        let expected = query();
+        assert!(expected.entities.iter().any(|row| row["name"] == "helper"));
+        let mut old_cache: serde_json::Value =
+            serde_json::from_slice(&fs::read(&cache).expect("read cache")).expect("cache JSON");
+        old_cache["query_cache_version"] = json!(QUERY_CACHE_VERSION - 1);
+
+        fs::remove_file(&cache).expect("remove cache");
+        assert_eq!(query().entities, expected.entities);
+        for invalid in ["{broken".to_owned(), old_cache.to_string()] {
+            fs::write(&cache, invalid).expect("damage cache");
+            let repaired = query();
+            assert_eq!(repaired.entities, expected.entities);
+            assert!(
+                repaired
+                    .warnings
+                    .iter()
+                    .any(|row| row.contains("refreshed"))
+            );
+            assert!(load_graph_cache(&cache).is_ok());
+        }
+        assert!(output.join("graph.nq").is_file());
     }
 
     #[test]

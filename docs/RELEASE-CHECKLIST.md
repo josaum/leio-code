@@ -1,7 +1,9 @@
 # LEIO Code release / install checklist
 
 Honest distribution path. **crates.io is not claimed.** The workspace publishes
-`leio-code` with a path dependency on `crates/leio-knowledge-core`.
+`leio-code` with path dependencies on `crates/leio-knowledge-core` and
+`crates/fast-code-parsers`. The document parsers are pinned to a public
+`parsers-rs` Git revision in `Cargo.lock`.
 
 ## Local / CI install (preferred)
 

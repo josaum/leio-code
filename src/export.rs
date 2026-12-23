@@ -157,8 +157,8 @@ pub fn export_formal_context(
     output_dir: &Path,
 ) -> Result<QueryEnvelope> {
     let started = Instant::now();
-    let mut context = build_formal_context(index);
-    add_wiki_sections(&mut context, root);
+    let sections = crate::knowledge::wiki_section_incidences(root);
+    let context = build_formal_context(index, &sections);
 
     fs::create_dir_all(output_dir)
         .with_context(|| format!("failed to create {}", output_dir.display()))?;
@@ -206,32 +206,13 @@ pub fn export_formal_context(
     fs::write(&manifest_path, manifest_raw)
         .with_context(|| format!("failed to write {}", manifest_path.display()))?;
 
-    // Lattice artifacts are an optional enhancement beside the formal
-    // context itself: without a resolvable fca wheel the export still lands
-    // and nav keeps its index + Arrow fallbacks. Oversized contexts still
-    // fail loudly inside `try_induce_from_pairs`.
-    let mut lattice_warnings: Vec<String> = Vec::new();
-    let lattice = if fca::wheel_available() {
-        let mut artifact =
-            crate::lattice::try_induce_from_pairs(&structural_incidence_pairs_for_fca(&context))?;
-        crate::lattice::attach_source_provenance(&mut artifact, index, root);
-        crate::lattice::attach_heading_functor(&mut artifact, root);
-        Some(artifact)
-    } else {
-        lattice_warnings.push(
-            "lattice induction skipped: no fca wheel resolved; set LEIO_FCA_WHEEL / LEIO_FCA_FIND_LINKS or commit artifacts/wheels/"
-                .to_string(),
-        );
-        None
-    };
-    let lattice_paths = lattice
-        .as_ref()
-        .map(|artifact| crate::lattice::write_artifacts(output_dir, artifact))
-        .transpose()?;
-    let (lattice_path, owl_path) = match lattice_paths {
-        Some(paths) => (paths.0.display().to_string(), paths.1.display().to_string()),
-        None => (String::new(), String::new()),
-    };
+    let mut lattice =
+        crate::lattice::try_induce_from_pairs(&structural_incidence_pairs_for_fca(&context))?;
+    crate::lattice::attach_source_provenance(&mut lattice, index, root);
+    crate::lattice::apply_heading_functor(&mut lattice, &sections);
+    let (lattice_path, owl_path) = crate::lattice::write_artifacts(output_dir, &lattice)?;
+    let lattice_path = lattice_path.display().to_string();
+    let owl_path = owl_path.display().to_string();
 
     Ok(QueryEnvelope {
         schema_version: crate::model::SCHEMA_VERSION.to_string(),
@@ -257,28 +238,16 @@ pub fn export_formal_context(
             "attributes": manifest.attribute_count,
             "incidences": manifest.incidence_count,
             "object_kinds": manifest.object_kinds,
-            "lattice_built": lattice.is_some(),
-            "lattice_concepts": lattice.as_ref().map_or(0, |row| row.concepts.len()),
-            "lattice_morphisms": lattice
-                .as_ref()
-                .map_or(0, |row| row.category.morphisms.len()),
-            "functor_coherence": lattice.as_ref().map_or(0.0, |row| row.functor.coherence),
-            "heading_objects": lattice.as_ref().map_or(0, |row| row.heading_objects.len()),
-            "heading_morphisms": lattice
-                .as_ref()
-                .map_or(0, |row| row.heading_category.morphisms.len()),
-            "heading_functor": lattice
-                .as_ref()
-                .map_or("", |row| row.heading_functor.name.as_str()),
-            "heading_functor_coherence": lattice
-                .as_ref()
-                .map_or(0.0, |row| row.heading_functor.coherence),
-            "heading_functor_preserved": lattice
-                .as_ref()
-                .map_or(0, |row| row.heading_functor.preserved),
-            "heading_functor_total": lattice
-                .as_ref()
-                .map_or(0, |row| row.heading_functor.total),
+            "lattice_built": true,
+            "lattice_concepts": lattice.concepts.len(),
+            "lattice_morphisms": lattice.category.morphisms.len(),
+            "functor_coherence": lattice.functor.coherence,
+            "heading_objects": lattice.heading_objects.len(),
+            "heading_morphisms": lattice.heading_category.morphisms.len(),
+            "heading_functor": lattice.heading_functor.name,
+            "heading_functor_coherence": lattice.heading_functor.coherence,
+            "heading_functor_preserved": lattice.heading_functor.preserved,
+            "heading_functor_total": lattice.heading_functor.total,
             "lattice": lattice_path,
             "owl": owl_path,
         })],
@@ -307,34 +276,28 @@ pub fn export_formal_context(
                 line: None,
                 detail: "formal context incidences".to_string(),
             },
-        ]
-        .into_iter()
-        .chain(lattice.as_ref().map(|row| EvidenceItem {
-            kind: "artifact".to_string(),
-            path: lattice_path.clone(),
-            line: None,
-            detail: format!(
-                "concept lattice ({} concepts, identity {:.3}, heading functor {:.3})",
-                row.concepts.len(),
-                row.functor.coherence,
-                row.heading_functor.coherence
-            ),
-        }))
-        .chain(lattice.as_ref().map(|_| EvidenceItem {
-            kind: "artifact".to_string(),
-            path: owl_path.clone(),
-            line: None,
-            detail: "induced OWL TBox (cover as rdfs:subClassOf)".to_string(),
-        }))
-        .collect(),
-        warnings: {
-            let mut warnings = if output_dir == default_formal_context_output_dir(root) {
-                Vec::new()
-            } else {
-                vec!["non-default output directory used".to_string()]
-            };
-            warnings.extend(lattice_warnings);
-            warnings
+            EvidenceItem {
+                kind: "artifact".to_string(),
+                path: lattice_path,
+                line: None,
+                detail: format!(
+                    "concept lattice ({} concepts, identity {:.3}, heading functor {:.3})",
+                    lattice.concepts.len(),
+                    lattice.functor.coherence,
+                    lattice.heading_functor.coherence
+                ),
+            },
+            EvidenceItem {
+                kind: "artifact".to_string(),
+                path: owl_path,
+                line: None,
+                detail: "induced OWL TBox (cover as rdfs:subClassOf)".to_string(),
+            },
+        ],
+        warnings: if output_dir == default_formal_context_output_dir(root) {
+            Vec::new()
+        } else {
+            vec!["non-default output directory used".to_string()]
         },
         meta: None,
         timing_ms: started.elapsed().as_millis(),
@@ -349,7 +312,7 @@ pub fn default_hypergraph_output_dir(root: &Path) -> PathBuf {
 
 /// Incidence hypergraph bundle from the same `(G, M, I)` as [`export_formal_context`]:
 /// attribute-centric and object-centric hyperedges plus pairwise incidences (`schema`:
-/// `example.formal_context_hypergraph.v1`). Includes `fca_fast` wheel structural lattice stats
+/// `example.formal_context_hypergraph.v1`). Includes structural lattice stats
 /// (same structural pairs as node-row FCA enrichment).
 pub fn export_hypergraph(
     index: &RepoIndex,
@@ -357,7 +320,7 @@ pub fn export_hypergraph(
     output_dir: &Path,
 ) -> Result<QueryEnvelope> {
     let started = Instant::now();
-    let context = build_formal_context(index);
+    let context = build_formal_context(index, &crate::knowledge::wiki_section_incidences(root));
 
     fs::create_dir_all(output_dir)
         .with_context(|| format!("failed to create {}", output_dir.display()))?;
@@ -413,9 +376,9 @@ pub fn export_hypergraph(
     let vertices_union = context.objects.len() + context.attributes.len();
 
     let semantic_tooling = json!({
-        "leio_indexer": "tree-sitter (Rust, Python, JavaScript, TypeScript, TSX) plus git-aware traversal; same incidence builder as `export formal-context`.",
+        "leio_indexer": "Repository index and local wiki sections from the same incidence builder as `export formal-context`.",
         "fca_fast": fca_stats,
-        "example_platform": "Runtime document→ontology induction (FCA join-closure + Crepe) lives in example-platform; LEIO uses vendored `fca-fast-core` on repo structural pairs for tooling-compatible lattice summaries.",
+        "example_platform": "Runtime document→ontology induction (FCA join-closure + Crepe) lives in example-platform; This export reports the selected induction engine and its structural input under fca_fast.",
         "example_align": "Ontology alignment is provided by the example-align service (HTTP/Arrow Flight); not invoked by this export — call separately for merge / alignment jobs.",
         "office_parsers_rs": "Binary office and email parsing is implemented in office-parsers-rs; example-api installs prebuilt PyO3 wheels from the workspace `artifacts/wheels/manylinux/` wheelhouse. LEIO indexes those crates as source text here, not parsed document IR.",
         "workspace_wheelhouse": "Cross-compiled PyO3 wheels live under `<workspace>/artifacts/wheels/manylinux/` (maturin); API Docker `COPY artifacts/wheels/manylinux/` and `pip install` them. Optional Python-side FCA (`fca_fast` from office-parsers-rs/fca-fast-py) uses the same wheels — see `make leio-code-build-fca-wheel` and leio-code README.",
@@ -546,7 +509,7 @@ pub fn export_arrow_nodes(
         entities.push(entity);
     });
 
-    let fca_stats = enrich_entities_with_fca(index, &mut entities);
+    let fca_stats = enrich_entities_with_fca(index, root, &mut entities);
 
     // Export-time embedding is optional. When an embed URL is configured, fill
     // the three float vectors with canonical BGE-M3 embeddings of three distinct
@@ -705,13 +668,18 @@ pub fn export_arrow_nodes(
 /// Structural pairs for live lattice induction and freshness checks.
 /// Preserve the explicit repository root when reading live wiki inputs.
 pub(crate) fn structural_fca_pairs_at(index: &RepoIndex, root: &Path) -> Vec<(String, String)> {
-    let mut context = build_formal_context(index);
-    add_wiki_sections(&mut context, root);
-    structural_incidence_pairs_for_fca(&context)
+    structural_fca_pairs(index, &crate::knowledge::wiki_section_incidences(root))
 }
 
-fn add_wiki_sections(builder: &mut ContextBuilder, root: &Path) {
-    for section in crate::knowledge::wiki_section_incidences(root) {
+pub(crate) fn structural_fca_pairs(
+    index: &RepoIndex,
+    sections: &[crate::knowledge::WikiSectionInc],
+) -> Vec<(String, String)> {
+    structural_incidence_pairs_for_fca(&build_formal_context(index, sections))
+}
+
+fn add_wiki_sections(builder: &mut ContextBuilder, sections: &[crate::knowledge::WikiSectionInc]) {
+    for section in sections {
         let object_id = section.object_id();
         let mut metadata = BTreeMap::new();
         metadata.insert("file".to_string(), section.source_path.clone());
@@ -745,7 +713,7 @@ fn add_wiki_sections(builder: &mut ContextBuilder, root: &Path) {
     }
 }
 
-/// Structural `(object_id, attribute_label)` pairs for lattice induction via the wheel.
+/// Structural `(object_id, attribute_label)` pairs for lattice induction.
 /// Excludes `symbol:` objects so the lattice stays tractable (same rule as node-row enrichment).
 fn structural_incidence_pairs_for_fca(context: &ContextBuilder) -> Vec<(String, String)> {
     let mut pairs = Vec::with_capacity(context.incidences.len());
@@ -769,23 +737,25 @@ fn fca_structural_lattice_stats(pairs: &[(String, String)]) -> Value {
             "membership_objects": 0,
         });
     }
-    let memberships = match fca::induct(pairs) {
-        Ok(lattice) => fca::derive_memberships(&lattice, MembershipOptions::default()),
+    let (lattice, engine) = match fca::induct_with_engine(pairs) {
+        Ok(outcome) => outcome,
         Err(err) => {
             return json!({
-                "skipped_reason": format!("fca wheel unavailable: {err}"),
+                "skipped_reason": format!("FCA induction failed: {err}"),
                 "input_pairs": pairs.len(),
                 "distinct_primary_concepts": 0,
                 "membership_objects": 0,
             });
         }
     };
+    let memberships = fca::derive_memberships(&lattice, MembershipOptions::default());
     let mut concepts = HashSet::new();
     for m in memberships.values() {
         concepts.insert(m.primary_concept_id.clone());
     }
     json!({
-        "wheel": "fca_fast",
+        "engine": engine,
+        "wheel": (engine == "fca_fast").then_some(engine),
         "role": "structural lattice over non-symbol objects — same pairs as node-row tagging",
         "input_pairs": pairs.len(),
         "membership_objects": memberships.len(),
@@ -799,13 +769,13 @@ fn fca_structural_lattice_stats(pairs: &[(String, String)]) -> Value {
 /// `export formal-context` emits — files, symbols, env vars, redis keys, api
 /// routes, docker services, cartridges, profiles, secret sets, plus their
 /// derived `topic:` / `family:` attributes), induces the concept lattice via
-/// the pre-built `fca_fast` wheel, then appends `fcaConcept:` / `fcaFamily:` / `fcaIntent:`
+/// the selected FCA engine, then appends `fcaConcept:` / `fcaFamily:` / `fcaIntent:`
 /// / `fcaParent:` tags to each row's `relations` keyed by
 /// `metadata.logical_id`.
 ///
 /// Set `LEIO_FCA_ENRICH=0` to skip enrichment (e.g. for benchmarking).
 /// Returns a structured summary for the export envelope's `meta.fca`.
-fn enrich_entities_with_fca(index: &RepoIndex, entities: &mut [Value]) -> Value {
+fn enrich_entities_with_fca(index: &RepoIndex, root: &Path, entities: &mut [Value]) -> Value {
     let mut stats = json!({
         "enabled": true,
         "rows_tagged": 0,
@@ -826,8 +796,6 @@ fn enrich_entities_with_fca(index: &RepoIndex, entities: &mut [Value]) -> Value 
         return stats;
     }
 
-    let context = build_formal_context(index);
-
     // Restrict the FCA induction to *structural* objects — files, cartridges,
     // api_routes, deploy_targets, profiles, secret_sets, docker_services,
     // env_vars, redis_keys. Individual symbols are excluded because they
@@ -838,7 +806,7 @@ fn enrich_entities_with_fca(index: &RepoIndex, entities: &mut [Value]) -> Value 
     //
     // Symbols still receive FCA tags below: each symbol inherits its parent
     // file's membership, which is exactly the partition we'd want.
-    let pairs = structural_incidence_pairs_for_fca(&context);
+    let pairs = structural_fca_pairs_at(index, root);
 
     stats["input_pairs"] = json!(pairs.len());
 
@@ -847,13 +815,16 @@ fn enrich_entities_with_fca(index: &RepoIndex, entities: &mut [Value]) -> Value 
         return stats;
     }
 
-    let memberships = match fca::induct(&pairs) {
-        Ok(lattice) => fca::derive_memberships(&lattice, MembershipOptions::default()),
+    let (lattice, engine) = match fca::induct_with_engine(&pairs) {
+        Ok(outcome) => outcome,
         Err(err) => {
-            stats["skipped_reason"] = json!(format!("fca wheel unavailable: {err}"));
+            stats["skipped_reason"] = json!(format!("FCA induction failed: {err}"));
             return stats;
         }
     };
+
+    stats["engine"] = json!(engine);
+    let memberships = fca::derive_memberships(&lattice, MembershipOptions::default());
 
     let mut rows_tagged = 0usize;
     let mut tags_added = 0usize;
@@ -1146,7 +1117,10 @@ pub fn record_batch_to_node_entities(batch: &RecordBatch) -> Result<Vec<Value>> 
     Ok(entities)
 }
 
-fn build_formal_context(index: &RepoIndex) -> ContextBuilder {
+fn build_formal_context(
+    index: &RepoIndex,
+    sections: &[crate::knowledge::WikiSectionInc],
+) -> ContextBuilder {
     let mut builder = ContextBuilder::default();
     let mut aggregated_envs: BTreeMap<String, AggregatedEnvVar> = BTreeMap::new();
     let mut aggregated_redis: BTreeMap<String, AggregatedRedisKey> = BTreeMap::new();
@@ -1612,6 +1586,7 @@ fn build_formal_context(index: &RepoIndex) -> ContextBuilder {
         }
     }
 
+    add_wiki_sections(&mut builder, sections);
     builder
 }
 
@@ -2996,6 +2971,7 @@ pub struct ProvenancedIncidenceRead {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -3004,8 +2980,8 @@ mod tests {
 
     use super::{
         build_formal_context, default_arrow_nodes_output_dir, env_attribute_label,
-        export_arrow_nodes, export_hypergraph, read_arrow_node_batches, record_batch_node_ids,
-        record_batch_to_node_entities, redis_attribute_label,
+        export_arrow_nodes, export_formal_context, export_hypergraph, read_arrow_node_batches,
+        record_batch_node_ids, record_batch_to_node_entities, redis_attribute_label,
     };
     use crate::model::{
         AccessKind, DeployTargetRecord, EnvVarOccurrence, FileRecord, ProfileRecord,
@@ -3104,7 +3080,7 @@ mod tests {
             k8s_configmaps: Vec::new(),
         };
 
-        let context = build_formal_context(&index);
+        let context = build_formal_context(&index, &[]);
 
         assert!(
             context
@@ -3143,7 +3119,7 @@ mod tests {
     }
 
     #[test]
-    fn hypergraph_export_matches_formal_context_counts() {
+    fn hypergraph_matches_exported_heading_incidences() {
         let index = RepoIndex {
             version: 1,
             root: "/tmp/repo".to_string(),
@@ -3168,6 +3144,10 @@ mod tests {
             k8s_configmaps: Vec::new(),
         };
         let root = temp_repo_root();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("docs/guide.md"), "# Guide\n\nRepository guide to reading source files.\n\n## Edits\n\nHow declarations change in this checkout.\n").unwrap();
+        let formal = root.join("formal_out");
+        export_formal_context(&index, &root, &formal).unwrap();
         let out = root.join("hyper_out");
         export_hypergraph(&index, &root, &out).expect("hypergraph export");
         let raw = fs::read_to_string(out.join("hypergraph.json")).expect("read hypergraph.json");
@@ -3179,15 +3159,25 @@ mod tests {
             v.pointer("/semantic_tooling/workspace_wheelhouse")
                 .is_some()
         );
-        let ctx = build_formal_context(&index);
-        assert_eq!(
-            v["counts"]["objects"].as_u64().unwrap() as usize,
-            ctx.objects.len()
-        );
-        assert_eq!(
-            v["counts"]["incidences"].as_u64().unwrap() as usize,
-            ctx.incidences.len()
-        );
+        let formal_pairs: BTreeSet<(String, String)> =
+            fs::read_to_string(formal.join("incidences.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|line| {
+                    let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                    (
+                        row["object_id"].as_str().unwrap().to_owned(),
+                        row["attribute_id"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect();
+        let hyper_pairs: BTreeSet<(String, String)> =
+            serde_json::from_value(v["views"]["pairwise_incidences"].clone()).unwrap();
+        assert!(formal_pairs.iter().any(|(object, attr)| {
+            object.starts_with("section:docs/guide.md#") && attr == "attr:heading:Edits"
+        }));
+        assert_eq!(hyper_pairs, formal_pairs);
+        assert_eq!(v["counts"]["incidences"], json!(formal_pairs.len()));
     }
 
     #[test]
@@ -3257,7 +3247,7 @@ services:
             k8s_configmaps: Vec::new(),
         };
 
-        let context = build_formal_context(&index);
+        let context = build_formal_context(&index, &[]);
         assert!(context.objects.contains_key("cartridge:revops"));
         assert!(
             context
