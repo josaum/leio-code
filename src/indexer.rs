@@ -6,7 +6,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::LazyLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,7 +13,7 @@ use anyhow::{Context, Result};
 use ignore::WalkBuilder;
 use regex::Regex;
 use time::OffsetDateTime;
-use tree_sitter::{Language, Node, Parser};
+use tree_sitter::{Node, Parser};
 
 use crate::config::load_repo_config;
 use crate::model::{
@@ -22,6 +21,7 @@ use crate::model::{
     EnvVarOccurrence, FileRecord, IndexSummary, K8sConfigMapRecord, ProfileRecord,
     RedisKeyOccurrence, RepoIndex, SecretSetRecord, SourceLanguage, SymbolKind, SymbolOccurrence,
 };
+use crate::parser_support::{declaration, detect_language, ts_language, walk_named};
 use crate::search;
 
 // Bumped 6 → 7 in P0 #2 Phases 1/1b/4: JS/Rust/Makefile/npm detectors land +
@@ -53,8 +53,9 @@ use crate::search;
 // re-running `extract_env_vars`, so the version must bump to force a
 // re-extract of cached Python files.
 // Bumped 19 → 20: rebuild Windows indexes with slash-separated file paths.
-// Bumped 20 → 21: Sounio source-language variant.
-const INDEX_VERSION: u32 = 21;
+// Invalidate both v21 variants. One lacked Sounio and the other lacked
+// the corrected SQL kinds and Kotlin locations.
+const INDEX_VERSION: u32 = 22;
 
 /// Public accessor for the indexer's schema version. Used by report-rendering
 /// callers (e.g. `diagnostics::RunMeta`) so they don't need a `pub` constant.
@@ -105,9 +106,14 @@ pub const INDEX_PATH_ENV: &str = "LEIO_INDEX_PATH";
 
 /// Returns where the index lives for `root`.
 ///
-/// Uses [`INDEX_PATH_ENV`] when it is set and non-empty, otherwise
-/// `<root>/.leio-code/index.json`.
+/// An explicit CLI path wins for this repository. Otherwise use
+/// [`INDEX_PATH_ENV`] when nonempty, then `<root>/.leio-code/index.json`.
 pub fn default_index_path(root: &Path) -> PathBuf {
+    if let Some((repo, path)) = CLI_INDEX.get()
+        && repo == root
+    {
+        return path.clone();
+    }
     resolve_index_path(root, std::env::var_os(INDEX_PATH_ENV).as_deref())
 }
 
@@ -120,6 +126,20 @@ fn resolve_index_path(root: &Path, configured: Option<&std::ffi::OsStr>) -> Path
         Some(value) if !value.is_empty() => root.join(value),
         _ => root.join(".leio-code").join("index.json"),
     }
+}
+
+// One command per CLI process. Pin the location once so graph, index,
+// model and locks agree without mutating the process environment.
+// Library callers and lookups in a different root retain their defaults.
+static CLI_INDEX: std::sync::OnceLock<(PathBuf, PathBuf)> = std::sync::OnceLock::new();
+
+#[doc(hidden)]
+pub fn pin_index_path(root: &Path, index: &Path) -> Result<()> {
+    let absolute = std::path::absolute(index)?;
+    absolute.parent().context("invalid index path")?;
+    CLI_INDEX
+        .set((root.to_path_buf(), absolute))
+        .map_err(|_| anyhow::anyhow!("CLI index path already selected"))
 }
 
 /// Returns the directory that holds LEIO Code's generated state for `root`.
@@ -152,7 +172,7 @@ pub fn default_index_summary_path(root: &Path) -> PathBuf {
 /// Takes the rebuild lock that guards `index_path`.
 ///
 /// The lock sits beside the index, so it is writable whenever the index is.
-fn acquire_index_lock(index_path: &Path) -> Result<crate::sidecar::SidecarLock> {
+pub(crate) fn acquire_index_lock(index_path: &Path) -> Result<crate::sidecar::SidecarLock> {
     let dir = index_path.parent().unwrap_or_else(|| Path::new("."));
     crate::sidecar::acquire_lock_in(dir, "index")
 }
@@ -391,11 +411,11 @@ pub fn build_or_update_index(root: &Path, index_path: &Path, quiet: bool) -> Res
             eprintln!("{warning}");
         }
     }
-    for path in discovered.paths {
-        let rel = relative_path(root, &path);
+    for path in &discovered.paths {
+        let rel = relative_path(root, path);
         let metadata =
-            fs::metadata(&path).with_context(|| format!("failed to stat {}", path.display()))?;
-        if should_skip_large_file(&path, metadata.len()) {
+            fs::metadata(path).with_context(|| format!("failed to stat {}", path.display()))?;
+        if should_skip_large_file(path, metadata.len()) {
             continue;
         }
         let modified_unix_ms = system_time_to_unix_ms(metadata.modified().ok());
@@ -418,7 +438,7 @@ pub fn build_or_update_index(root: &Path, index_path: &Path, quiet: bool) -> Res
                     | SourceLanguage::CSharp
                     | SourceLanguage::Razor
                     | SourceLanguage::Rust
-            ) && let Ok(content) = fs::read_to_string(&path)
+            ) && let Ok(content) = fs::read_to_string(path)
             {
                 routes.extend(extract_routes_for_file(&rel, existing.language, &content));
             }
@@ -426,34 +446,34 @@ pub fn build_or_update_index(root: &Path, index_path: &Path, quiet: bool) -> Res
             continue;
         }
 
-        let content = match fs::read_to_string(&path) {
-            Ok(content) => content,
-            // Binary data under a source name: `.sio` is also an event-data
-            // format, `.ts` a video stream. The file is recorded without a
-            // language, so that the run goes on and the index stays fresh.
-            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
-                if !quiet {
-                    eprintln!("skipped {rel}: not valid UTF-8");
-                }
-                files.push(FileRecord {
-                    path: rel,
-                    language: SourceLanguage::Text,
-                    bytes,
-                    modified_unix_ms,
-                    symbols: Vec::new(),
-                    env_vars: Vec::new(),
-                    redis_keys: Vec::new(),
-                    subprocess_calls: Vec::new(),
-                    http_calls: Vec::new(),
-                    unresolved_edges: Vec::new(),
-                });
-                continue;
+        let raw = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+        let language = detect_language(path);
+        let Ok(content) = String::from_utf8(raw) else {
+            // A single fixture in another encoding should not prevent navigation
+            // in the rest of the tree. Keep a metadata row so freshness checks
+            // see this file and a future edit can restore its extracted facts.
+            if !quiet {
+                eprintln!("indexed metadata only for non-UTF-8 source {rel:?}");
             }
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to read {}", path.display()));
-            }
+            files.push(FileRecord {
+                path: rel,
+                // .sio also identifies binary event data.
+                language: if language == SourceLanguage::Sounio {
+                    SourceLanguage::Text
+                } else {
+                    language
+                },
+                bytes,
+                modified_unix_ms,
+                symbols: Vec::new(),
+                env_vars: Vec::new(),
+                redis_keys: Vec::new(),
+                subprocess_calls: Vec::new(),
+                http_calls: Vec::new(),
+                unresolved_edges: Vec::new(),
+            });
+            continue;
         };
-        let language = detect_language(&path);
         let symbols = extract_symbols(&rel, language, &content);
         let env_vars = extract_env_vars(&rel, language, &content);
         let redis_keys = extract_redis_keys(&rel, language, &content);
@@ -537,9 +557,10 @@ pub fn build_or_update_index(root: &Path, index_path: &Path, quiet: bool) -> Res
         unresolved_edges,
     };
 
-    // Collect Kubernetes ConfigMaps from YAML files already read during the walk.
+    // Reuse the discovery list. ConfigMap extraction also covers YAML above
+    // the per-file index size limit.
     let mut k8s_configmaps = Vec::new();
-    for path in discover_source_files(root)?.paths {
+    for path in &discovered.paths {
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -547,8 +568,8 @@ pub fn build_or_update_index(root: &Path, index_path: &Path, quiet: bool) -> Res
         if !matches!(ext, "yaml" | "yml") {
             continue;
         }
-        let rel = relative_path(root, &path);
-        let Ok(content) = fs::read_to_string(&path) else {
+        let rel = relative_path(root, path);
+        let Ok(content) = fs::read_to_string(path) else {
             continue;
         };
         if let Some(record) = detect_k8s_configmap(&rel, &content) {
@@ -790,7 +811,7 @@ pub(crate) fn max_source_bytes(path: &Path) -> u64 {
     }
 }
 
-fn is_deprioritized_by_include_roots(
+pub(crate) fn is_deprioritized_by_include_roots(
     root: &Path,
     path: &Path,
     include_roots: Option<&HashSet<String>>,
@@ -828,7 +849,7 @@ fn is_excluded_dir(name: &str, config: &crate::config::LeioConfig) -> bool {
 /// pointing at `<main-repo>/.git/worktrees/<name>`. Submodules also use a
 /// `.git` file, but point at `.git/modules/<name>` — those hold different code
 /// and stay indexed, so this check is deliberately narrower than "has a .git".
-fn is_linked_git_worktree(dir: &Path) -> bool {
+pub(crate) fn is_linked_git_worktree(dir: &Path) -> bool {
     let git_path = dir.join(".git");
     if !git_path.is_file() {
         return false;
@@ -878,54 +899,23 @@ fn default_exclude_dirs() -> HashSet<String> {
     .collect()
 }
 
-fn detect_language(path: &Path) -> SourceLanguage {
-    let name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default();
-    if matches!(name, ".env" | ".env.example" | ".env.local") {
-        return SourceLanguage::Env;
-    }
-    if name == "Dockerfile" {
-        return SourceLanguage::Text;
-    }
-    if matches!(name, "Makefile" | "makefile" | "GNUmakefile") {
-        return SourceLanguage::Make;
-    }
-    if name == "package.json" {
-        return SourceLanguage::NpmScript;
-    }
-    match path.extension().and_then(|value| value.to_str()) {
-        Some("rs") => SourceLanguage::Rust,
-        Some("py") => SourceLanguage::Python,
-        Some("ts") => SourceLanguage::TypeScript,
-        Some("tsx") => SourceLanguage::Tsx,
-        Some("cs" | "csx") => SourceLanguage::CSharp,
-        Some("razor" | "cshtml") => SourceLanguage::Razor,
-        Some("go") => SourceLanguage::Go,
-        Some("c") => SourceLanguage::C,
-        Some("h") => SourceLanguage::C,
-        Some("cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx") => SourceLanguage::Cpp,
-        Some("sh" | "bash") => SourceLanguage::Bash,
-        Some("java") => SourceLanguage::Java,
-        Some("kt" | "kts") => SourceLanguage::Kotlin,
-        Some("html" | "htm") => SourceLanguage::Html,
-        Some("css") => SourceLanguage::Css,
-        Some("swift") => SourceLanguage::Swift,
-        Some("js" | "mjs") => SourceLanguage::JavaScript,
-        Some("json") => SourceLanguage::Json,
-        Some("toml") => SourceLanguage::Toml,
-        Some("yaml" | "yml") => SourceLanguage::Yaml,
-        Some("sql") => SourceLanguage::Sql,
-        Some("env") => SourceLanguage::Env,
-        Some("ttl" | "owl" | "jsonld" | "rdf" | "nt" | "nq" | "trig" | "n3") => SourceLanguage::Rdf,
-        Some("sio") => SourceLanguage::Sounio,
-        _ => SourceLanguage::Text,
+/// Regex matches arrive in source order. Count line breaks between matches
+/// once, even when a minified file contains thousands of declarations.
+fn line_counter(source: &str) -> impl FnMut(usize) -> usize + '_ {
+    let mut scanned = 0;
+    let mut line = 1;
+    move |offset| {
+        line += source[scanned..offset]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count();
+        scanned = offset;
+        line
     }
 }
 
-/// Swift UI/app sources (JAI Team). tree-sitter-swift is not a workspace
-/// crate; regex is enough for `find symbol` / empty-index integrity.
+/// Swift's index uses a declaration scan, including actors, protocols and
+/// extensions. Graph export has a separate Tree-sitter traversal.
 fn extract_swift_symbols(path: &str, source: &str) -> Vec<SymbolOccurrence> {
     static DECL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -934,6 +924,7 @@ fn extract_swift_symbols(path: &str, source: &str) -> Vec<SymbolOccurrence> {
         .expect("swift decl")
     });
     let mut out = Vec::new();
+    let mut line_at = line_counter(source);
     for cap in DECL.captures_iter(source) {
         let kind = match cap.get(1).map(|m| m.as_str()).unwrap_or("") {
             "func" => SymbolKind::Function,
@@ -948,11 +939,7 @@ fn extract_swift_symbols(path: &str, source: &str) -> Vec<SymbolOccurrence> {
         if name.is_empty() {
             continue;
         }
-        let line = source[..cap.get(0).map(|m| m.start()).unwrap_or(0)]
-            .bytes()
-            .filter(|b| *b == b'\n')
-            .count()
-            + 1;
+        let line = line_at(cap.get(0).expect("full regex match").start());
         out.push(SymbolOccurrence {
             name: name.to_string(),
             kind,
@@ -1006,13 +993,26 @@ pub(crate) fn extract_symbols(
     };
 
     let mut out = Vec::new();
-    walk_symbols(
-        tree.root_node(),
-        parser_source.as_ref(),
-        path,
-        language,
-        &mut out,
-    );
+    let source = parser_source.as_ref();
+    walk_named(tree.root_node(), None, |node, enclosing_type| {
+        if let Some((kind, name)) = declaration(language, node, source) {
+            let (kind, qual_name) = resolve_method_scope(language, kind, enclosing_type, name);
+            out.push(SymbolOccurrence {
+                name: name.to_owned(),
+                kind,
+                path: path.to_owned(),
+                line: node.start_position().row + 1,
+                language,
+                qual_name,
+            });
+        }
+        // An inner helper belongs to the local function, not to its class.
+        if opens_local_scope(language, node.kind()) {
+            None
+        } else {
+            scope_type_name(language, node, source).or(enclosing_type)
+        }
+    });
     dedupe_symbols(out)
 }
 
@@ -1022,22 +1022,26 @@ fn regex_symbols(
     language: SourceLanguage,
     pattern: &Regex,
 ) -> Vec<SymbolOccurrence> {
+    let mut line_at = line_counter(source);
     pattern
         .captures_iter(source)
         .filter_map(|cap| {
-            let kind = match cap.get(1)?.as_str() {
-                "fun" | "function" => SymbolKind::Function,
+            let keyword = cap.get(1)?;
+            let kind = match keyword.as_str() {
+                "fun" => SymbolKind::Function,
                 "class" | "object" => SymbolKind::Class,
                 "interface" => SymbolKind::Interface,
-                "table" | "view" | "procedure" => SymbolKind::Module,
+                word if word.eq_ignore_ascii_case("function") => SymbolKind::Function,
+                _ if language == SourceLanguage::Sql => SymbolKind::Module,
                 _ => SymbolKind::Variable,
             };
             let name = cap.get(2)?.as_str();
-            let line = source[..cap.get(0)?.start()]
-                .bytes()
-                .filter(|b| *b == b'\n')
-                .count()
-                + 1;
+            // A Kotlin match may begin with blank lines. SQL starts at CREATE.
+            let line = line_at(if language == SourceLanguage::Kotlin {
+                keyword.start()
+            } else {
+                cap.get(0)?.start()
+            });
             Some(SymbolOccurrence {
                 name: name.to_string(),
                 kind,
@@ -1067,14 +1071,11 @@ fn extract_sql_symbols(path: &str, source: &str) -> Vec<SymbolOccurrence> {
 fn extract_html_symbols(path: &str, source: &str) -> Vec<SymbolOccurrence> {
     static TAG: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"<([A-Za-z][A-Za-z0-9:-]*)").expect("html tags"));
+    let mut line_at = line_counter(source);
     TAG.captures_iter(source)
         .filter_map(|cap| {
             let name = cap.get(1)?.as_str();
-            let line = source[..cap.get(0)?.start()]
-                .bytes()
-                .filter(|b| *b == b'\n')
-                .count()
-                + 1;
+            let line = line_at(cap.get(0)?.start());
             Some(SymbolOccurrence {
                 name: name.to_string(),
                 kind: SymbolKind::Class,
@@ -1091,19 +1092,12 @@ fn extract_css_symbols(path: &str, source: &str) -> Vec<SymbolOccurrence> {
     static SELECTOR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?m)(?:^|\})\s*([.#][A-Za-z_][A-Za-z0-9_-]*)").expect("css selectors")
     });
-    let mut scanned_until = 0;
-    let mut line = 1;
+    let mut line_at = line_counter(source);
     SELECTOR
         .captures_iter(source)
         .filter_map(|cap| {
             let selector = cap.get(1)?;
-            // Matches arrive in source order: scan each byte at most once.
-            // Use the selector, not the preceding brace/whitespace in the match.
-            line += source[scanned_until..selector.start()]
-                .bytes()
-                .filter(|b| *b == b'\n')
-                .count();
-            scanned_until = selector.start();
+            let line = line_at(selector.start());
             Some(SymbolOccurrence {
                 name: selector.as_str().to_string(),
                 kind: SymbolKind::Class,
@@ -1147,110 +1141,12 @@ mod css_line_tests {
     }
 }
 
-/// Visits every node in source order. The walk keeps its own stack: a deeply
-/// nested tree, which error recovery can build from flat source, must not be
-/// able to overflow the thread's.
-fn walk_symbols(
-    root: Node<'_>,
-    source: &str,
-    path: &str,
-    language: SourceLanguage,
-    out: &mut Vec<SymbolOccurrence>,
-) {
-    let mut cursor = root.walk();
-    // The type whose methods are being read, for each open node.
-    let mut scopes: Vec<Option<Rc<str>>> = Vec::new();
-    loop {
-        let enclosing_type = scopes.last().cloned().flatten();
-        scopes.push(visit_symbol(
-            cursor.node(),
-            source,
-            path,
-            language,
-            enclosing_type,
-            out,
-        ));
-        if cursor.goto_first_child() {
-            continue;
-        }
-        loop {
-            scopes.pop();
-            if cursor.goto_next_sibling() {
-                break;
-            }
-            if !cursor.goto_parent() {
-                return;
-            }
-        }
-    }
-}
-
-/// Records the symbol `node` declares, if any, and returns the scope its
-/// children are in.
-fn visit_symbol(
-    node: Node<'_>,
-    source: &str,
-    path: &str,
-    language: SourceLanguage,
-    enclosing_type: Option<Rc<str>>,
-    out: &mut Vec<SymbolOccurrence>,
-) -> Option<Rc<str>> {
-    if let Some(kind) = symbol_kind(language, node.kind())
-        && let Some(name_node) = symbol_name_node(language, node)
-        && let Ok(name) = name_node.utf8_text(source.as_bytes())
-    {
-        let trimmed = name.trim();
-        if !trimmed.is_empty() {
-            let (effective_kind, qual_name) =
-                resolve_method_scope(language, kind, enclosing_type.as_deref(), trimmed);
-            out.push(SymbolOccurrence {
-                name: trimmed.to_string(),
-                kind: effective_kind,
-                path: path.to_string(),
-                line: node.start_position().row + 1,
-                language,
-                qual_name,
-            });
-        }
-    }
-
-    // Function-like nodes open a fresh local scope — anything nested inside
-    // their body (helper `fn`, inner `def`, closure-local helpers) belongs
-    // to that body, not to the enclosing impl / class. Reset before
-    // descending so a Rust `impl Foo { fn bar() { fn helper() {} } }` gives
-    // `helper` no qual_name.
-    //
-    // Otherwise `scope_type_name` returns a fresh type-bearing scope (impl /
-    // class / trait); when it doesn't, descendants inherit the current one.
-    if opens_local_scope(language, node.kind()) {
-        return None;
-    }
-    scope_type_name(language, node, source)
-        .map(Rc::from)
-        .or(enclosing_type)
-}
-
-fn symbol_name_node<'a>(language: SourceLanguage, node: Node<'a>) -> Option<Node<'a>> {
-    if let Some(name) = node.child_by_field_name("name") {
-        return Some(name);
-    }
-    if matches!(language, SourceLanguage::C | SourceLanguage::Cpp)
-        && node.kind() == "function_definition"
-    {
-        let declarator = node.child_by_field_name("declarator")?;
-        return declarator
-            .child_by_field_name("declarator")
-            .or_else(|| declarator.child_by_field_name("name"));
-    }
-    None
-}
-
 /// Function-like node kinds that should isolate their bodies from the
 /// outer impl / class scope. Nested fn / def / lambda / closure inside
 /// such a node is a local helper, not a method of the outer type.
 fn opens_local_scope(language: SourceLanguage, node_kind: &str) -> bool {
     match language {
-        SourceLanguage::Rust => matches!(
+        SourceLanguage::Rust | SourceLanguage::Sounio => matches!(
             node_kind,
             "function_item" | "function_signature_item" | "closure_expression"
         ),
@@ -1283,49 +1179,36 @@ fn opens_local_scope(language: SourceLanguage, node_kind: &str) -> bool {
 }
 
 /// Returns the enclosing-type name when `node` opens a method-bearing scope.
-fn scope_type_name(language: SourceLanguage, node: Node<'_>, source: &str) -> Option<String> {
-    let bytes = source.as_bytes();
-    match (language, node.kind()) {
-        (SourceLanguage::Rust, "impl_item") => {
-            // `impl Foo` and `impl Trait for Foo` both expose Foo on the
-            // `type` field — the trait, when present, sits on `trait`.
-            node.child_by_field_name("type")
-                .and_then(|child| child.utf8_text(bytes).ok())
-                .map(|name| name.trim().to_string())
-                .filter(|name| !name.is_empty())
-        }
-        (SourceLanguage::Sounio, _) => crate::sounio::method_scope(node, source),
-        (SourceLanguage::Rust, "trait_item") => node
-            .child_by_field_name("name")
-            .and_then(|child| child.utf8_text(bytes).ok())
-            .map(|name| name.trim().to_string())
-            .filter(|name| !name.is_empty()),
-        (
+fn scope_type_name<'s>(
+    language: SourceLanguage,
+    node: Node<'_>,
+    source: &'s str,
+) -> Option<&'s str> {
+    let field = match (language, node.kind()) {
+        (SourceLanguage::Sounio, _) => return crate::sounio::method_scope(node, source),
+        // In both `impl Foo` and `impl Trait for Foo`, `type` names Foo.
+        (SourceLanguage::Rust, "impl_item") => "type",
+        (SourceLanguage::Rust, "trait_item")
+        | (
             SourceLanguage::CSharp | SourceLanguage::Razor,
             "class_declaration"
             | "struct_declaration"
             | "interface_declaration"
             | "record_declaration",
-        ) => node
-            .child_by_field_name("name")
-            .and_then(|child| child.utf8_text(bytes).ok())
-            .map(|name| name.trim().to_string())
-            .filter(|name| !name.is_empty()),
-        (SourceLanguage::Python, "class_definition") => node
-            .child_by_field_name("name")
-            .and_then(|child| child.utf8_text(bytes).ok())
-            .map(|name| name.trim().to_string())
-            .filter(|name| !name.is_empty()),
-        (
+        )
+        | (SourceLanguage::Python, "class_definition")
+        | (
             SourceLanguage::JavaScript | SourceLanguage::TypeScript | SourceLanguage::Tsx,
             "class_declaration",
-        ) => node
-            .child_by_field_name("name")
-            .and_then(|child| child.utf8_text(bytes).ok())
-            .map(|name| name.trim().to_string())
-            .filter(|name| !name.is_empty()),
-        _ => None,
-    }
+        ) => "name",
+        _ => return None,
+    };
+    let name = node
+        .child_by_field_name(field)?
+        .utf8_text(source.as_bytes())
+        .ok()?
+        .trim();
+    (!name.is_empty()).then_some(name)
 }
 
 /// Promote `Function` symbols to `Method` and attach a qualified `Type::name`
@@ -1360,106 +1243,6 @@ fn resolve_method_scope(
         _ => ".",
     };
     (effective_kind, Some(format!("{ty}{separator}{name}")))
-}
-
-fn symbol_kind(language: SourceLanguage, node_kind: &str) -> Option<SymbolKind> {
-    match language {
-        SourceLanguage::Rust => match node_kind {
-            // `function_signature_item` covers bodyless declarations inside
-            // `trait Foo { fn bar(&self); }`. They're classified Function
-            // here and then promoted to Method by `resolve_method_scope`
-            // when the walker is inside a trait/impl scope.
-            "function_item" | "function_signature_item" => Some(SymbolKind::Function),
-            "struct_item" => Some(SymbolKind::Struct),
-            "enum_item" => Some(SymbolKind::Enum),
-            "trait_item" => Some(SymbolKind::Trait),
-            "mod_item" => Some(SymbolKind::Module),
-            "const_item" | "static_item" => Some(SymbolKind::Constant),
-            "type_item" => Some(SymbolKind::TypeAlias),
-            _ => None,
-        },
-        SourceLanguage::Python => match node_kind {
-            "function_definition" => Some(SymbolKind::Function),
-            "class_definition" => Some(SymbolKind::Class),
-            _ => None,
-        },
-        SourceLanguage::JavaScript | SourceLanguage::TypeScript | SourceLanguage::Tsx => {
-            match node_kind {
-                "function_declaration" => Some(SymbolKind::Function),
-                "class_declaration" => Some(SymbolKind::Class),
-                "method_definition" => Some(SymbolKind::Method),
-                "interface_declaration" => Some(SymbolKind::Interface),
-                "type_alias_declaration" => Some(SymbolKind::TypeAlias),
-                "enum_declaration" => Some(SymbolKind::Enum),
-                "lexical_declaration" | "variable_declarator" => Some(SymbolKind::Variable),
-                _ => None,
-            }
-        }
-        SourceLanguage::CSharp | SourceLanguage::Razor => match node_kind {
-            "method_declaration" | "constructor_declaration" | "local_function_statement" => {
-                Some(SymbolKind::Method)
-            }
-            "class_declaration" => Some(SymbolKind::Class),
-            "struct_declaration" => Some(SymbolKind::Struct),
-            "interface_declaration" => Some(SymbolKind::Interface),
-            "enum_declaration" => Some(SymbolKind::Enum),
-            "record_declaration" => Some(SymbolKind::Struct),
-            "delegate_declaration" => Some(SymbolKind::TypeAlias),
-            "property_declaration" | "event_declaration" => Some(SymbolKind::Property),
-            "namespace_declaration" => Some(SymbolKind::Module),
-            _ => None,
-        },
-        SourceLanguage::Go => match node_kind {
-            "function_declaration" => Some(SymbolKind::Function),
-            "method_declaration" => Some(SymbolKind::Method),
-            "type_spec" => Some(SymbolKind::TypeAlias),
-            _ => None,
-        },
-        SourceLanguage::C | SourceLanguage::Cpp => match node_kind {
-            "function_definition" => Some(SymbolKind::Function),
-            "preproc_def" => Some(SymbolKind::Constant),
-            "struct_specifier" => Some(SymbolKind::Struct),
-            "class_specifier" => Some(SymbolKind::Class),
-            "enum_specifier" => Some(SymbolKind::Enum),
-            "type_definition" => Some(SymbolKind::TypeAlias),
-            _ => None,
-        },
-        SourceLanguage::Bash => match node_kind {
-            "function_definition" => Some(SymbolKind::Function),
-            _ => None,
-        },
-        SourceLanguage::Java => match node_kind {
-            "method_declaration" | "constructor_declaration" => Some(SymbolKind::Method),
-            "class_declaration" => Some(SymbolKind::Class),
-            "interface_declaration" => Some(SymbolKind::Interface),
-            "enum_declaration" => Some(SymbolKind::Enum),
-            _ => None,
-        },
-        SourceLanguage::Kotlin => match node_kind {
-            "function_declaration" => Some(SymbolKind::Function),
-            "class_declaration" | "object_declaration" => Some(SymbolKind::Class),
-            "property_declaration" => Some(SymbolKind::Property),
-            _ => None,
-        },
-        SourceLanguage::Html => match node_kind {
-            "element" => Some(SymbolKind::Class),
-            _ => None,
-        },
-        SourceLanguage::Css => match node_kind {
-            "class_selector" | "id_selector" => Some(SymbolKind::Class),
-            "declaration" => Some(SymbolKind::Property),
-            _ => None,
-        },
-        SourceLanguage::Swift => match node_kind {
-            "function_declaration" => Some(SymbolKind::Function),
-            "class_declaration" => Some(SymbolKind::Class),
-            "struct_declaration" => Some(SymbolKind::Struct),
-            "enum_declaration" => Some(SymbolKind::Enum),
-            _ => None,
-        },
-        SourceLanguage::Sounio => crate::sounio::symbol_kind(node_kind),
-        _ => None,
-    }
 }
 
 fn dedupe_symbols(items: Vec<SymbolOccurrence>) -> Vec<SymbolOccurrence> {
@@ -1939,34 +1722,12 @@ fn get_array(value: &toml::Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn ts_language(language: SourceLanguage) -> Option<Language> {
-    match language {
-        SourceLanguage::Rust => Some(tree_sitter_rust::LANGUAGE.into()),
-        SourceLanguage::Python => Some(tree_sitter_python::LANGUAGE.into()),
-        SourceLanguage::JavaScript => Some(tree_sitter_javascript::LANGUAGE.into()),
-        SourceLanguage::TypeScript => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
-        SourceLanguage::Tsx => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
-        SourceLanguage::CSharp => Some(tree_sitter_c_sharp::LANGUAGE.into()),
-        SourceLanguage::Razor => Some(tree_sitter_c_sharp::LANGUAGE.into()),
-        SourceLanguage::Go => Some(tree_sitter_go::LANGUAGE.into()),
-        SourceLanguage::C => Some(tree_sitter_c::LANGUAGE.into()),
-        SourceLanguage::Cpp => Some(tree_sitter_cpp::LANGUAGE.into()),
-        SourceLanguage::Bash => Some(tree_sitter_bash::LANGUAGE.into()),
-        SourceLanguage::Java => Some(tree_sitter_java::LANGUAGE.into()),
-        SourceLanguage::Html => Some(tree_sitter_html::LANGUAGE.into()),
-        SourceLanguage::Css => Some(tree_sitter_css::LANGUAGE.into()),
-        SourceLanguage::Swift => Some(tree_sitter_swift::LANGUAGE.into()),
-        SourceLanguage::Sounio => Some(tree_sitter_sounio::LANGUAGE.into()),
-        _ => None,
-    }
-}
-
 fn relative_path(root: &Path, path: &Path) -> String {
     let relative = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
     crate::checkout::slash_repo_path(&relative).into_owned()
 }
 
-fn system_time_to_unix_ms(value: Option<SystemTime>) -> i128 {
+pub(crate) fn system_time_to_unix_ms(value: Option<SystemTime>) -> i128 {
     value
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|duration| duration.as_millis() as i128)
@@ -2137,6 +1898,29 @@ mod tests {
         let loaded = load_fresh_index(root.path(), &index_path).expect("unchanged fresh index");
         assert_eq!(loaded.indexed_at, indexed.indexed_at);
         assert_eq!(loaded.files.len(), 300);
+    }
+
+    #[test]
+    fn invalid_utf8_retains_metadata_and_recovers_after_a_valid_edit() {
+        let (root, previous, index_path) = metadata_freshness_fixture(2);
+        let file = &previous.files[0];
+        assert!(!file.symbols.is_empty());
+        let path = root.path().join(&file.path);
+        let raw = b"# coding: latin-1\n# \xe9\ndef ghost():\n    pass\n";
+        fs::write(&path, raw).unwrap();
+        let index = build_or_update_index(root.path(), &index_path, true).unwrap();
+        assert_eq!(index.files.len(), 2);
+        let cached = load_fresh_index(root.path(), &index_path).expect("metadata stays fresh");
+        let record = cached.files.iter().find(|r| r.path == file.path).unwrap();
+        assert_eq!(record.bytes, raw.len());
+        assert_eq!(record.language, SourceLanguage::Python);
+        assert!(record.symbols.is_empty());
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        fs::write(&path, "def recovered():\n    pass\n").unwrap();
+        assert!(load_fresh_index(root.path(), &index_path).is_none());
+        let index = build_or_update_index(root.path(), &index_path, true).unwrap();
+        let record = index.files.iter().find(|r| r.path == file.path).unwrap();
+        assert!(record.symbols.iter().any(|s| s.name == "recovered"));
     }
 
     #[test]
@@ -2356,6 +2140,20 @@ transition_protocol Wean for T under P {
             let names: Vec<_> = symbols.iter().map(|symbol| symbol.name.as_str()).collect();
             assert_eq!(names, ["deep", "after"], "{path}");
         }
+    }
+
+    #[test]
+    fn index_still_extracts_configmaps_above_the_source_size_limit() {
+        let root = tempfile::tempdir().expect("repository");
+        let mut yaml =
+            String::from("kind: ConfigMap\nmetadata:\n  name: large\ndata:\n  KEY: value\n# ");
+        yaml.push_str(&"x".repeat(256 * 1024));
+        fs::write(root.path().join("large.yaml"), yaml).expect("write ConfigMap");
+        let index = build_or_update_index(root.path(), &default_index_path(root.path()), true)
+            .expect("index repository");
+        assert!(index.files.iter().all(|row| row.path != "large.yaml"));
+        assert_eq!(index.k8s_configmaps.len(), 1);
+        assert_eq!(index.k8s_configmaps[0].path, "large.yaml");
     }
 
     #[test]
@@ -2627,6 +2425,44 @@ export class Router {
                 .iter()
                 .any(|s| s.name == "build" && s.kind == SymbolKind::Function)
         );
+    }
+
+    #[test]
+    fn declaration_scans_track_lines_across_utf8_blank_lines_and_same_line_matches() {
+        for (path, lang, text, expected) in [
+            (
+                "Main.swift",
+                SourceLanguage::Swift,
+                "// café\r\n\r\nactor Model {}\r\n  func next() {}",
+                [("Model", 3), ("next", 4)],
+            ),
+            (
+                "Main.kt",
+                SourceLanguage::Kotlin,
+                "// café\r\n\r\n  class Model\n\n   public fun next() {}",
+                [("Model", 3), ("next", 5)],
+            ),
+            (
+                "main.html",
+                SourceLanguage::Html,
+                "<!-- café -->\r\n\n <main><button>",
+                [("main", 3), ("button", 3)],
+            ),
+            (
+                "schema.sql",
+                SourceLanguage::Sql,
+                "-- café\r\nCREATE\nTABLE items(n int);\n\nCreate Function next()",
+                [("items", 2), ("next", 5)],
+            ),
+        ] {
+            let symbols = extract_symbols(path, lang, text);
+            let actual: Vec<_> = symbols.iter().map(|s| (s.name.as_str(), s.line)).collect();
+            assert_eq!(actual, expected, "{path}");
+            if lang == SourceLanguage::Sql {
+                assert_eq!(symbols[0].kind, SymbolKind::Module);
+                assert_eq!(symbols[1].kind, SymbolKind::Function);
+            }
+        }
     }
 
     #[test]

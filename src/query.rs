@@ -1879,102 +1879,10 @@ fn push_indexed_route_candidates(
 pub fn find_api_routes(index: &RepoIndex, needle: &str) -> QueryEnvelope {
     let started = Instant::now();
     let query = needle.to_ascii_lowercase();
-    let example_registry = example_router_registry(index);
-    let core_auth_policy = load_core_auth_policy(index);
-    let active_env_cartridges = active_cartridges_from_env();
-    let profile_cartridges = cartridge_activation_profiles(index);
-
     let mut matches: Vec<serde_json::Value> = Vec::new();
     let mut evidence: Vec<EvidenceItem> = Vec::new();
-    let mut route_candidates: Vec<ApiRouteCandidate> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
     let summary: String;
-
-    for file in &index.files {
-        let path_lower = file.path.to_ascii_lowercase();
-        let looks_like_route_file = path_lower.contains("router")
-            || path_lower.contains("route")
-            || path_lower.contains("handler")
-            || path_lower.contains("/api/");
-        if file.language != crate::model::SourceLanguage::Python || !looks_like_route_file {
-            continue;
-        }
-
-        let file_path = Path::new(&index.root).join(&file.path);
-        let Ok(source) = fs::read_to_string(&file_path) else {
-            continue;
-        };
-        let documented_roles = documented_route_roles(&source);
-        let extracted_routes = extract_python_routes(&source);
-        let route_roles: Vec<(PythonRouteMatch, String)> = extracted_routes
-            .into_iter()
-            .map(|route| {
-                let route_role = infer_route_role(&route, &documented_roles);
-                (route, route_role)
-            })
-            .collect();
-        let canonical_paths_by_handler: HashMap<String, String> = route_roles
-            .iter()
-            .filter(|(_, route_role)| route_role.as_str() == "canonical")
-            .filter(|(route, _)| !route.handler.is_empty())
-            .map(|(route, _)| (route.handler.clone(), route.full_path.clone()))
-            .collect();
-
-        for (route, route_role) in route_roles {
-            let route_query_hit = route_matches_query(&query, &route);
-            if !route_query_hit {
-                continue;
-            }
-
-            let dedupe_key = format!(
-                "python_route:{}:{}:{}:{}",
-                file.path, route.line, route.method, route.full_path
-            );
-            if seen.insert(dedupe_key) {
-                let (mounted, mount_status, activation_profiles) = route_mount_metadata(
-                    &file.path,
-                    &example_registry.file_to_router,
-                    &example_registry.mounted_files,
-                    &active_env_cartridges,
-                    &profile_cartridges,
-                );
-                let (public, auth_policy, auth_source) = route_auth_metadata(
-                    index,
-                    &file.path,
-                    &route.full_path,
-                    route.auth_dependency.as_deref(),
-                    &example_registry.file_to_router,
-                    &core_auth_policy,
-                );
-                let canonical_path = if route_role == "compatibility_alias" {
-                    canonical_paths_by_handler.get(&route.handler).cloned()
-                } else {
-                    None
-                };
-                let (route_family, route_family_label) = infer_route_family(&route, &file.path);
-                route_candidates.push(ApiRouteCandidate {
-                    full_path: route.full_path,
-                    method: route.method,
-                    handler: route.handler,
-                    mounted,
-                    mount_status,
-                    activation_profiles,
-                    public,
-                    auth_policy,
-                    auth_source,
-                    route_role,
-                    canonical_path,
-                    route_family,
-                    route_family_label,
-                    file_path: file.path.clone(),
-                    line: route.line,
-                    language: file.language.as_str().to_string(),
-                });
-            }
-        }
-    }
-
-    push_indexed_route_candidates(index, Some(&query), &mut route_candidates, &mut seen);
+    let route_candidates = collect_route_candidates(index, Some(&query));
 
     if !route_candidates.is_empty() {
         let mut grouped = aggregate_route_candidates(route_candidates);
@@ -2084,6 +1992,7 @@ pub fn find_api_routes(index: &RepoIndex, needle: &str) -> QueryEnvelope {
             });
         }
     } else {
+        let mut seen = HashSet::new();
         for file in &index.files {
             if !is_routeish_file_path(&file.path) || is_low_signal_route_path(&file.path) {
                 continue;
@@ -2602,7 +2511,7 @@ fn documented_route_roles(source: &str) -> HashMap<String, String> {
     roles
 }
 
-pub(crate) fn collect_api_routes(index: &RepoIndex) -> Vec<AggregatedApiRoute> {
+fn collect_route_candidates(index: &RepoIndex, query: Option<&str>) -> Vec<ApiRouteCandidate> {
     let example_registry = example_router_registry(index);
     let core_auth_policy = load_core_auth_policy(index);
     let active_env_cartridges = active_cartridges_from_env();
@@ -2642,6 +2551,9 @@ pub(crate) fn collect_api_routes(index: &RepoIndex) -> Vec<AggregatedApiRoute> {
             .collect();
 
         for (route, route_role) in route_roles {
+            if query.is_some_and(|q| !route_matches_query(q, &route)) {
+                continue;
+            }
             let dedupe_key = format!(
                 "python_route:{}:{}:{}:{}",
                 file.path, route.line, route.method, route.full_path
@@ -2690,9 +2602,13 @@ pub(crate) fn collect_api_routes(index: &RepoIndex) -> Vec<AggregatedApiRoute> {
         }
     }
 
-    push_indexed_route_candidates(index, None, &mut route_candidates, &mut seen);
+    push_indexed_route_candidates(index, query, &mut route_candidates, &mut seen);
 
-    let mut grouped = aggregate_route_candidates(route_candidates);
+    route_candidates
+}
+
+pub(crate) fn collect_api_routes(index: &RepoIndex) -> Vec<AggregatedApiRoute> {
+    let mut grouped = aggregate_route_candidates(collect_route_candidates(index, None));
     grouped.sort_by(|left, right| {
         left.file_path
             .cmp(&right.file_path)

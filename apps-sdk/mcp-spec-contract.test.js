@@ -12,7 +12,7 @@ import {
   SUPPORTED_PROTOCOL_VERSIONS,
   TOOL_EXECUTION_FORBIDDEN,
   appsSdkServerOptions,
-  decorateCacheableResult,
+  CACHE_HINTS,
   isStatelessHttpRequest,
   validateHttpProtocolRequest,
 } from "../mcp/mcp-spec-2025-11-25.js";
@@ -43,8 +43,8 @@ test("Apps SDK is dual-era MCP 2026-07-28 with 2025-11-25 handshake", () => {
   assert.ok(IMPLEMENTATION_APPS_SDK.description);
   assert.ok(IMPLEMENTATION_APPS_SDK.websiteUrl);
   const options = appsSdkServerOptions();
-  assert.deepEqual(options.capabilities.tools, {});
-  assert.deepEqual(options.capabilities.resources, {});
+  assert.equal(options.capabilities.tools.listChanged, false);
+  assert.equal(options.capabilities.resources.listChanged, false);
   assert.match(options.instructions, /2026-07-28/);
   assert.equal(TOOL_EXECUTION_FORBIDDEN.taskSupport, "forbidden");
 });
@@ -65,15 +65,8 @@ test("hosted ToolAnnotations stay on the MCP hint set", () => {
 });
 
 test("Apps SDK cacheable results and HTTP 2026-07-28 header validation use IMPLEMENTATION_APPS_SDK", () => {
-  const decorated = decorateCacheableResult(
-    { resources: [] },
-    { implementation: IMPLEMENTATION_APPS_SDK },
-  );
-  assert.equal(decorated.resultType, "complete");
-  assert.equal(
-    decorated._meta["io.modelcontextprotocol/serverInfo"].name,
-    "leio-code-apps-sdk",
-  );
+  assert.deepEqual(appsSdkServerOptions().cacheHints, CACHE_HINTS);
+  assert.deepEqual(CACHE_HINTS["resources/read"], { ttlMs: 0, cacheScope: "private" });
   assert.equal(MCP_ERROR_HEADER_MISMATCH, -32020);
   assert.equal(MCP_ERROR_UNSUPPORTED_PROTOCOL_VERSION, -32022);
   assert.equal(

@@ -37,7 +37,7 @@ const binaryVersion = execFileSync(binary, ['--version'], { encoding: 'utf8' }).
 assert.ok(binaryVersion.includes(inspectedSource.revision.slice(0, 12)), `Binary/source mismatch: source ${inspectedSource.revision.slice(0, 12)}, binary ${binaryVersion}`);
 const scenarios = [
   { name: 'Investigate MCP binary selection', task: 'MCP binary resolution installed cargo executable', file: 'mcp/resolve-binary.js', caller: 'resolveBinaryPath', callee: 'findInstalledBinary' },
-  { name: 'Trace context ranking', task: 'context file ranking scoring exact identifier relevance', file: 'src/context.rs', caller: 'build_context_bundle', callee: 'rank_files' },
+  { name: 'Trace context ranking', task: 'context file ranking scoring exact identifier relevance', file: 'src/context.rs', caller: 'build_context_bundle_with_options', legacyCaller: 'build_context_bundle', callee: 'rank_files' },
   { name: 'Follow workflow policy dispatch', task: 'persist workflow approval retry revision inputs', file: 'crates/leio-harness/src/workflow.rs', caller: 'apply', callee: 'apply_with_deployment_policy' },
 ];
 let client, transport;
@@ -58,9 +58,10 @@ try {
   await connect();
   await call('leio_code_index', {});
   const orientation = await call('leio_code_context', { task: scenarios[0].task, limit: 5 });
-  for (const scenario of scenarios) await call('leio_code_graph', { kind: 'symbols-in', needle: scenario.file });
+  for (const scenario of scenarios) await call('leio_code_graph', { kind: 'symbols-in', needle: scenario.file, limit: 100, full: true });
   for (const scenario of scenarios) {
     const runs = [];
+    let measuredCaller;
     for (let i = 0; i < repeats; i++) {
       const session = `benchmark-${process.pid}-${rows.length}-${i}`;
       const nav = args => call('leio_code_nav', { session, ...args });
@@ -68,16 +69,20 @@ try {
       const context = await call('leio_code_context', { task: scenario.task, limit: 5 });
       const ranked = context.envelope.entities[0].files_to_read.map(r => r.path);
       assert.ok(ranked.includes(scenario.file), 'Labeled implementation missing from bounded context');
-      const graph = await call('leio_code_graph', { kind: 'symbols-in', needle: scenario.file });
-      const caller = graph.envelope.entities.find(e => e.name === scenario.caller);
-      assert.ok(caller?.symbol);
+      const graph = await call('leio_code_graph', { kind: 'symbols-in', needle: scenario.file, limit: 100, full: true });
+      // Earlier releases ranked directly in the public wrapper.
+      const definitions = graph.envelope.entities.filter(e => e.symbol && e.path === scenario.file);
+      const caller = definitions.find(e => e.name === scenario.caller)
+        ?? definitions.find(e => scenario.legacyCaller && e.name === scenario.legacyCaller);
+      assert.ok(caller?.symbol, `Expected caller missing in ${scenario.file}`);
+      measuredCaller = caller.name;
       await nav({ kind: 'goto', needle: caller.symbol });
       const before = cursor(await nav({ kind: 'here' }));
       const listed = await nav({ kind: 'callees' });
       assert.deepEqual(cursor(await nav({ kind: 'here' })), before, 'Listing changed cursor');
       const candidates = listed.envelope.entities.filter(e => e.role === 'result');
-      const selectedIndex = candidates.findIndex(e => JSON.stringify(e).includes(scenario.callee) && JSON.stringify(e).includes(scenario.file));
-      assert.ok(selectedIndex >= 0, `Expected callee missing: ${JSON.stringify(candidates)}`);
+      const selectedIndex = candidates.find(e => e.symbol === scenario.callee && e.path === scenario.file)?.index;
+      assert.ok(Number.isInteger(selectedIndex) && selectedIndex >= 0, `Expected callee missing: ${JSON.stringify(candidates)}`);
       await nav({ kind: 'select', index: selectedIndex });
       const after = cursor(await nav({ kind: 'here' }));
       assert.equal(after.symbol, scenario.callee);
@@ -90,7 +95,7 @@ try {
     }
     const sorted = runs.map(r => r.elapsed_ms).sort((a,b) => a-b);
     const median = sorted.length % 2 ? sorted[Math.floor(sorted.length/2)] : (sorted[sorted.length/2-1]+sorted[sorted.length/2])/2;
-    rows.push({ ...scenario, median_ms: Math.round(median * 10) / 10, runs });
+    rows.push({ name: scenario.name, task: scenario.task, file: scenario.file, caller: measuredCaller, callee: scenario.callee, median_ms: Math.round(median * 10) / 10, runs });
     console.error(`${scenario.name}: ${median} ms median; ${runs.length}/${repeats} completed`);
   }
   const report = {

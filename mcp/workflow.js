@@ -43,11 +43,20 @@ export function contextNextCalls(envelope, { repoRoot, indexPath, graphKinds, se
     for (const file of files) {
       if (!nonempty(file?.path) || seen.has(file.path)) continue;
       seen.add(file.path);
-      const symbol = file.symbols?.find(row => callable(row) && Number.isInteger(row.line) && row.line > 0)
-        ?? file.symbols?.find(row => Number.isInteger(row.line) && row.line > 0);
+      // Context has already ranked exact definitions ahead of other matches.
+      const symbol = file.symbols?.find(row => Number.isInteger(row.line) && row.line > 0 && row.anchor_selection !== "inventory");
       const scope = { repo_root: repoRoot, ...(indexPath ? { index_path: indexPath } : {}) };
-      if (symbol) calls.push({ tool:"leio_code_nav", arguments:{...scope, ...(navigationSession(session) ? {session:navigationSession(session)} : {}), kind:"goto", needle:`definition:${file.path}#${symbol.line}`}, reason:`Open the indexed ${symbol.name} definition with live source and freshness` });
-      else if (!graphKinds || graphKinds.includes("symbols-in")) calls.push({tool:"leio_code_graph", arguments:{...scope,kind:"symbols-in",needle:file.path},reason:"Inspect exact definitions in this ranked file"});
+      if (symbol) {
+        const name = symbol.anchor_selection === "named" ? `:${symbol.name}` : "";
+        calls.push({
+          tool: "leio_code_nav",
+          arguments: { ...scope, ...(navigationSession(session) ? { session: navigationSession(session) } : {}),
+            kind: "goto", needle: `definition:${file.path}#${symbol.line}${name}` },
+          reason: `Open the indexed ${symbol.name} definition with live source and freshness`,
+        });
+      } else if (!graphKinds || graphKinds.includes("symbols-in")) {
+        calls.push({tool:"leio_code_graph", arguments:{...scope,kind:"symbols-in",needle:file.path},reason:"Inspect exact definitions in this ranked file"});
+      }
       if (calls.length === 3) break;
     }
     return calls;

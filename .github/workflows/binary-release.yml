@@ -116,10 +116,9 @@ jobs:
         id: version
         shell: bash
         run: echo "version=$(node -p 'require("./mcp/package.json").version')" >> "$GITHUB_OUTPUT"
-      - name: Verify raw binaries and prepare locked stdio dependencies
+      - name: Verify raw binaries
         run: |
           (cd release-assets && sha256sum -c ./*.sha256)
-          (cd mcp && npm ci --omit=dev --ignore-scripts --no-audit --no-fund)
       - name: Assemble distributions
         env:
           VERSION: ${{ steps.version.outputs.version }}

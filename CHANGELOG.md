@@ -4,13 +4,35 @@ All notable changes to LEIO Code. Format follows [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
-## [2.8.0] — 2026-12-22
+## [2.8.0] — 2026-12-23
 
 ### Added
 
 - Sounio (`.sio`) is a supported language. The index lists functions, types, effects, units, ontology classes and the other declarations; the code graph resolves imports and calls by the compiler's own module and binding rules, so an edge names the function the compiled program calls. A method call is linked only when the receiver's type is written in the source (a typed parameter, `let` or module-level variable, a struct literal, a `T::new(..)` declared to return `T`, `self`); a call the rules cannot decide stays unresolved. The grammar is in `crates/tree-sitter-sounio`.
+- Added an optional local evidence view and a hosted MCP Apps handshake. Clients without UI support retain text output. Local stdio also accepts three earlier Claude Desktop protocol revisions.
+- Added form input for incomplete repository queries, progress on request, cancellation of active analysis and change notifications for local indexes and the public widget.
+- Added interactive language selection for the `code_review` prompt, validated multi-round responses, and a loopback MCP requirements check in CI. The test catalog stays separate from deployed tools.
+- Added MCP 2026-07-28 discovery, cache hints, the `code_review` prompt, language checklists and contextual completions on stdio and HTTP. Kept the 2025-11-25 handshake for existing clients.
+- Added local `ingest` for streaming text, document contents and optional code declaration ranges into Arrow IPC batches. The reusable `fast-code-parsers` crate shares grammars and declaration recognition with the index and graph.
+- Added optional whole-line reading plans to CLI and MCP context. The planner uses the existing graph encoder to suggest tests and distributes a source byte budget across files while preserving the original ranking.
+- Added a local LeJEPA code graph encoder for CLI and stdio MCP context. Rust trains two 64-dimensional spaces for task retrieval and file relationships. The `encoder` command supports fitting, inspection, vector queries, related files and a held-out link audit.
+- Fixed local Python import resolution at the repository root and under `src/`, including the package depth of `from . import name`. Existing graph caches refresh on the next graph request.
+- Made `--index-path` select the same state directory for the index, model, graph exports and search sidecar. This flag takes precedence over `LEIO_INDEX_PATH`.
+- Filtered watcher notifications about creation and metadata of the repository root while preserving child changes and explicit rescan requests.
+- Added `scripts/benchmark_encoder.py` to compare the default with encoder-off and lexical controls on the same tasks and verify model reuse.
+- Extended JavaScript and TypeScript indexing and code graph discovery to `.jsx`, `.cjs`, `.mts` and `.cts`.
+- Added opt-in `context --codec b1` and `--codec b3` for paired path and declaration evidence. Fitting and inference run locally in Rust. The CLI reports how many files received a bonus.
+- Added paired retrieval benchmarks with per-task file recall, full coverage, hit rate, reciprocal rank, repeated CLI timings and input fingerprints. `scripts/retrieval_history.py` builds task fixtures from later Git commits.
 - Added `contracts-and-docs` CI job in `.github/workflows/ci.yml` enforcing `scripts/check_doc_links.py`, `.agents/scripts/validate_swe_os.py --strict`, Python routing/distribution tests, `apps-sdk` tests, and stdio `mcp` tests (`TD-007`).
 - Aligned repository to the 3-tier Antigravity Engineering Operating System (`AGENTS.md`, scoped `.agents/rules/`, read-only specialist subagents, deterministic `.agents/hooks.json` & validator, opt-in `.githooks/commit-msg`, `.github/PULL_REQUEST_TEMPLATE.md`, and additive `docs/{engineering,adr,research}/`) plus synchronized four-repository integration ADR (`ADR-0001`).
+
+### Changed
+
+- Multiline `context` requests can use the fifth file slot for a distinct opening-line match when logs or reproduction steps dominate the description. Unambiguous test and header matches can move closer to their source. Explicit references, component scopes and diff priority remain intact.
+- `index` prepares the repository model by default. `context` reports model use, fallback and cache state in `selection_policy.codec`. Use `--codec off` for one context request or `LEIO_CONTEXT_CODEC=off` for a process. The index schema is now version 22.
+- The indexer and code graph now use one iterative Tree-sitter cursor per walk, avoiding recursive descent and preserving parent scope on deeply nested input.
+- Swift, Kotlin, SQL and HTML declaration scans now count line breaks in a single pass, as the CSS extractor already did.
+- Descriptive `context` queries use bounded source matches and O-Laya's concept extent and order projection to rerank indexed files. Scoring reuses normalized text and path scores, defers symbol JSON construction, and loads only the graph tables needed for retrieval.
 
 ### Fixed
 
@@ -22,6 +44,14 @@ All notable changes to LEIO Code. Format follows [Keep a Changelog](https://keep
 - The code graph names the function in a Rust `f::<T>()` call. It used to name the type argument.
 - RDF files between 2 and 8 MiB, which were already indexed, can now be read back by `nav` and `find text`.
 - Dead-code queries treat top-level `tests/`, `test/`, `__tests__/`, `benches/` and `examples/` directories like nested ones, as entry points.
+- The path-only and symbol-only retrieval controls now measure separate evidence, including term rarity. Symbol-only file ranking no longer rewards paths or environment keys.
+- Source matching recognizes both words in identifiers such as `HTTPServer` and uses descriptions to separate ambiguous call definitions. Empty call syntax no longer counts as a name.
+- Kotlin anchors skip leading blank lines. SQL declaration kinds now respect case-insensitive keywords.
+- A non-UTF-8 source fixture no longer prevents indexing the rest of a repository. The index keeps its file metadata, reports the affected path and resumes extraction after a valid edit.
+- Root-level paths now receive the same intent hints as nested paths. Lowercase calls, benchmark tasks and code coverage queries get explicit routing. Context skips graph evidence when the export manifest is missing, unreadable or stale.
+- The documentation checker keeps linked checkouts under `.worktrees/` separate from the selected revision. Each checkout remains independently checkable.
+- The repository self-check reads the shared plugin payload list, verifies each required entry against the checkout and checks that both packaging scripts consume the list.
+
 - Fixed broken relative link `../../src/graph.rs` → `../../src/code_graph.rs` in `papers/leio-code-icse/PAPER.md` so `scripts/check_doc_links.py` passes cleanly (`TD-001`).
 - Updated stale `"18-tool"` stdio MCP references in `README.md` and `docs/PUBLIC-SOURCE.md` to `"19-tool"` matching `schema/leio-code-mcp-service-descriptor.json` (`TD-002`).
 

@@ -15,10 +15,13 @@
     "leio-mcp": "bin/leio-mcp.js"
   },
   "dependencies": {
+    "@modelcontextprotocol/client": "2.6.0",
+    "@modelcontextprotocol/ext-apps": "2.2.0",
     "@modelcontextprotocol/sdk": "1.32.2",
+    "@modelcontextprotocol/server": "2.6.0",
     "zod": "4.6.7"
   },
-  "bundleDependencies": ["@modelcontextprotocol/sdk", "zod"],
+  "bundleDependencies": ["@modelcontextprotocol/client", "@modelcontextprotocol/ext-apps", "@modelcontextprotocol/sdk", "@modelcontextprotocol/server", "zod"],
   "scripts": {
     "postinstall": "node install.js"
   },

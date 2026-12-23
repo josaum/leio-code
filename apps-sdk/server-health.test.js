@@ -361,7 +361,7 @@ test("OPTIONS /mcp returns ACAO for chatgpt.com", async (t) => {
       "Access-Control-Request-Method": "POST",
     },
   });
-  assert.equal(denied.status, 204);
+  assert.equal(denied.status, 403);
   assert.equal(denied.headers.get("access-control-allow-origin"), null);
 });
 

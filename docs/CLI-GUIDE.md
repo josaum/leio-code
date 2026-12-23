@@ -27,12 +27,14 @@ Pass `--repo` on every command (or `cd` there and use `--repo .`).
 | --- | --- |
 | Exact ownership of a symbol, env var, Redis key, route | `find` |
 | A ranked working set for a natural-language task | `context` |
+| Inspect the local model, embed a query or file, or predict unlinked neighbors | `encoder` |
 | What a name *means* in this tree (bindings, callers, secrets redacted) | `explain` |
 | Contract / wiring drift | `doctor` |
 | Callers, callees, imports, dead code | `graph` |
 | Walk files, headings, lattice; pin an IRI | `nav` (`explain` = SPARQL proof) |
 | Local wiki + formal graph | `knowledge compile\|status\|explain\|sparql` |
 | Formal context, code graph, Arrow nodes, hypergraph | `export` |
+| Complete text and optional declaration ranges as Arrow batches | [`ingest`](#stream-local-text) |
 | Snapshot: profile, facets, packages, session | `status` / `capabilities` |
 
 Start an agent task with `leio_code_context(task, repo_root)`: it returns ranked
@@ -43,6 +45,103 @@ directly to graph; repeating the startup sequence before each edit is unnecessar
 
 Agent routing: [skills/leio-code/SKILL.md](../skills/leio-code/SKILL.md).
 Positioning: [docs/POSITIONING.md](../docs/POSITIONING.md).
+
+## Stream local text
+
+`ingest` reads the exact directory or regular file passed to `--repo`. It
+works outside Git. It runs locally without an index, model, network call or
+event journal. Raw content stays on the requested output channel. Treat
+the stream as sensitive source data.
+
+```bash
+leio-code --repo . ingest --output /tmp/project.arrows
+leio-code --repo src ingest --symbols --output /tmp/source.arrows
+leio-code --repo docs ingest --batch-rows 256 --chunk-bytes 16384 |
+  python -c 'import sys, pyarrow.ipc as ipc
+for batch in ipc.open_stream(sys.stdin.buffer):
+    print(batch.num_rows)'
+```
+
+Both output modes produce a **stream**. Use `pyarrow.ipc.open_stream` or
+`arrow_ipc::reader::StreamReader`. The CLI writes a JSON summary to stderr.
+`--output` publishes a new file only after the writer finishes and refuses
+to overwrite an existing path. Rust consumers can pass a synchronous
+`RecordBatch` callback to `leio_code::ingest::stream`. Slow readers apply
+backpressure, and a consumer error stops the walk.
+
+```python
+import pyarrow.ipc as ipc
+
+with ipc.open_stream("/tmp/project.arrows") as batches:
+    for batch in batches:
+        print(batch.num_rows, batch.column("status").to_pylist()[:3])
+```
+
+### Scope and formats
+
+Every regular file in scope is eligible, including hidden files, Markdown,
+plain text, configuration, unknown extensions and extensionless files.
+The default walk honors ignore rules, `include_roots` and `exclude_dirs`.
+`--all` includes ignored and generated directories, which can be large.
+The walk skips symlinks, linked worktrees and internal directories such
+as `.git` and `.leio-code`. Known credential names such as `.env*` and
+some leading private key headers are protected. These checks cannot
+guarantee removal of secrets from arbitrary files.
+
+- UTF-8 text is streamed through EOF with its original line endings and
+  UTF-8 BOM intact. UTF-16LE and UTF-16BE with a BOM are decoded to UTF-8.
+  Decoded NUL marks binary data. Malformed encodings are reported.
+- File signatures and container members select the pinned `parsers-rs`
+  readers for text-layer PDF, DOCX, PPTX, XLS/XLSX/XLSB, MIME messages
+  and Outlook MSG. They project document text such as paragraphs, speaker
+  notes, cells and formulas. A reader can materialize one document in
+  memory. Document text is an extraction and can lose layout or glyphs.
+  There is no OCR, attachment recursion or password prompt.
+- Gzip and ordinary ZIP members stream through the text decoder without
+  writing member files. There is no recursive archive expansion.
+  `--document-mib` defaults to 128 MiB for document input and archive
+  expansion. A ZIP may have up to 65,536 entries. Oversize inputs receive
+  a terminal status. These budgets do not restrict plain text length.
+
+### Reading the rows
+
+Rows are contiguous per source. `path` is relative to the root, `folder`
+holds its parent, and `member` names a ZIP entry or is empty. `format`
+records the decoder. `language` is a hint from the name or content.
+`chunk_index` starts at zero. `byte_start` and `byte_end` are half-open
+byte offsets into the emitted UTF-8 text, including for decoded documents.
+
+| `status` | Consumer action |
+| --- | --- |
+| `chunk` | Append `text` in order. Keep the source provisional. |
+| `symbol` | Read `symbol_name`, `symbol_kind` and the declaration range. The text field is empty. |
+| `ok` | Append this last `text` and commit the source. An empty file has one empty `ok` row. |
+| Any other status or missing terminal | Discard provisional rows for that source. Inspect the terminal status and summary. |
+
+A completed stream can contain individual failures. Check `errors`,
+`skipped` and `statuses` as well as the process exit code. `files` counts
+input paths. A ZIP can produce multiple terminal rows. `text_bytes`
+counts bytes emitted, including provisional chunks. The default limits
+are 1,024 rows, 1 MiB of combined UTF-8 column data per batch and 64 KiB
+of text per row. Arrow offsets, fixed-width fields and IPC framing add
+overhead. Use `--batch-rows`, `--batch-bytes` and `--chunk-bytes` to
+adjust these independently. The payload budget must fit each source path.
+
+`--symbols` runs [fast-code-parsers](../crates/fast-code-parsers/README.md)
+on recognized code. It keeps one decoded input up to `--ast-mib` (default
+8 MiB) to preserve syntax across chunk boundaries. The terminal
+`ast_status` reports a clean tree, error recovery, unsupported syntax,
+an input or symbol exceeding the budget, or failure. Text continues
+through EOF in each case.
+
+Reproduce the synthetic round-trip check and timed runs after building
+the release CLI with `uv run --with pyarrow python scripts/benchmark_ingest.py --repo .`.
+The harness verifies a mixed fixture through PyArrow and checks the SHA-256
+digest of each completed plain UTF-8 file against the checkout. For emitted
+`.py` files up to 8 MiB it compares class and function names and start lines
+with Python's standard `ast` parser. It reports reference parse failures
+and oversized files separately. It times the
+Rust producer separately with a null sink, one warm-up and five measured runs.
 
 ## MCP
 
@@ -105,11 +204,14 @@ Codex local stdio: [installation guide](../docs/install-stdio.md). `codex/connec
 
 ## What stays on disk
 
-Everything under `<repo>/.leio-code/`:
+By default, local index artifacts live in `<repo>/.leio-code/`. Use
+`--index-path /writable/directory/index.json` or `LEIO_INDEX_PATH` to keep
+the index and its derived model outside the checkout.
 
 | Path | Role |
 | --- | --- |
 | `index.json` | Symbol / env / Redis / route index |
+| `exports/code-encoder-v1/model.bin` | Repository-local context model, sparse postings and file vectors |
 | `search.duckdb` | Identifier-aware FTS sidecar |
 | `exports/arrow-nodes-v1/nodes.arrow` | Local FCA / adaptive search (Arrow IPC) |
 | `exports/arrow-nodes-v1/nodes.search` | Packed mmap sidecar (norms + vectors) |
@@ -133,7 +235,35 @@ Everything under `<repo>/.leio-code/`:
 
 Secrets in `explain` are redacted unless `--show-secrets` on a TTY.
 
-### Encoder model and width
+### Local code graph encoder
+
+`index` and `context` maintain the [local encoder](research/CODE_ENCODER.md)
+automatically. It runs on CPU and uses the local code graph. In a checkout
+with at least two supported, nonempty program files, try the following.
+
+```sh
+leio-code --json index
+leio-code --json encoder inspect
+leio-code --json context --limit 5 -- 'resolve imported symbols'
+leio-code --json context --limit 8 --read-budget 65536 -- 'resolve imported symbols'
+leio-code --json encoder query 'resolve imported symbols'
+leio-code --json encoder file src/main.rs
+leio-code --json encoder related src/main.rs --limit 5
+leio-code --json encoder audit
+```
+
+Use paths from your own index. `encoder query` ranks by cosine, while
+`context` combines that score with source, path and graph evidence.
+`context --codec lexical` omits the cosine. `context --codec off` skips
+the encoder for a single query. `LEIO_CONTEXT_CODEC=off` also skips
+preparation during indexing.
+
+For a bounded reading session, follow `entities[0].read_plan.files`.
+`--read-budget` counts source bytes in inclusive line ranges. `--test-slots 0`
+keeps the ranked paths and only allocates ranges. See the
+[reading plan contract](CONTEXT_BUNDLE.md#budgeted-reading).
+
+### Configured embedding service model and width
 
 The encoder is described by two values that travel together, in `[embed]` of
 `.leio-code/config.toml` (or `LEIO_CODE_EMBED_MODEL` / `LEIO_CODE_EMBED_DIM`,
@@ -211,14 +341,14 @@ In a monorepo, pin `--repo` to the package you are editing. `status` lists
 Cargo/pnpm/npm `workspace_members`. `LEIO_MAX_INDEX_FILES` (default 80000)
 caps a whole-tree walk.
 
-`LEIO_INDEX_PATH` moves the index out of the repository, for a read-only
-checkout such as a container image. Point it at a writable file (for example
-`/var/lib/app/leio-code/index.json`); a relative value resolves against the
-repository root. The index summary, rebuild and session locks, nav sessions,
-the search sidecar and exports then live in that file's directory, and nothing
-is written under the repository except the event journal, which
-`LEIO_EVENTS_DIR` or `LEIO_DISABLE_EVENTS=1` also moves or stops. The
-`--index-path` flag places only the index, its summary and its rebuild lock.
+For a read-only checkout, set `LEIO_INDEX_PATH` to a writable file such as
+`/var/lib/app/leio-code/index.json`. A relative environment value resolves
+against the repository root. An explicit `--index-path` takes precedence
+and relative CLI paths resolve against the working directory. Both forms
+place the index summary, rebuild and session locks, nav sessions, search
+sidecar, graph exports and encoder model beside the selected index.
+Give each repository its own directory. Use `LEIO_EVENTS_DIR` to move
+the event journal or `LEIO_DISABLE_EVENTS=1` to turn it off.
 
 `LEIO_INDEX_TTL_SECS` (default 300) is the freshness window before a lookup
 reindexes; set `0` to always rebuild. On-demand concept-lattice induction is

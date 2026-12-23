@@ -230,8 +230,11 @@ class PatchCompletionBudgetTests(unittest.TestCase):
             self.assertNotIn("provider", body)
             with self.assertRaises(ValueError):
                 inference_request({**config, "endpoint": "https://other.example"}, [], 250, json_action=False)
-        with self.assertRaises(urllib.error.HTTPError):
+        with self.assertRaises(urllib.error.HTTPError) as redirect:
             PinnedEndpointRedirectHandler().redirect_request(request, None, 302, "", {}, "https://other.example")
+        with redirect.exception as error:
+            self.assertEqual(error.code, 302)
+            self.assertEqual(error.url, config["endpoint"])
         response = {"model": "test-model", "choices": [{"message": {"content": "ok"}}],
                     "usage": {"total_tokens": 15, "completion_tokens": 1}}
         self.assertEqual(inference_result(response, config)[1]["tokens"], 15)

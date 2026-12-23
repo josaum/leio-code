@@ -39,6 +39,12 @@ fn supported_source_extensions_survive_discovery_and_persistence() {
         ("rs", Rust, "fn example() {}\n"),
         ("py", Python, "def example():\n    pass\n"),
         ("ts", TypeScript, "export function example(): void {}\n"),
+        ("mts", TypeScript, "export function example(): void {}\n"),
+        (
+            "cts",
+            TypeScript,
+            "export interface Example { id: number }\n",
+        ),
         (
             "tsx",
             Tsx,
@@ -46,6 +52,16 @@ fn supported_source_extensions_survive_discovery_and_persistence() {
         ),
         ("js", JavaScript, "export function example() {}\n"),
         ("mjs", JavaScript, "export function example() {}\n"),
+        (
+            "jsx",
+            JavaScript,
+            "export function Example() { return <p>Ready</p>; }\n",
+        ),
+        (
+            "cjs",
+            JavaScript,
+            "function example() {}\nmodule.exports = example;\n",
+        ),
         ("swift", Swift, "func example() {}\n"),
         ("sql", Sql, "CREATE TABLE example (id INTEGER);\n"),
         ("sio", Sounio, "fn example() -> i64 { 0 }\n"),
@@ -75,6 +91,15 @@ fn supported_source_extensions_survive_discovery_and_persistence() {
                     "{path}: expected {expected:?}, found {:?}",
                     file.language
                 )),
+                Some(file)
+                    if matches!(expected, JavaScript | TypeScript | Tsx)
+                        && !file
+                            .symbols
+                            .iter()
+                            .any(|symbol| symbol.name.eq_ignore_ascii_case("example")) =>
+                {
+                    failures.push(format!("{path}: missing declaration"));
+                }
                 Some(_) => {}
             }
         }

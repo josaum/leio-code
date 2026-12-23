@@ -8,6 +8,8 @@ import {
   buildTokenEndpoint,
   createPkcePair,
   exchangeAuthorizationCode,
+  loadIssuer,
+  verifyIssuer,
 } from "./pkce.mjs";
 
 test("base64url encoding matches RFC 7636 example inputs", () => {
@@ -63,6 +65,7 @@ test("buildPkceAuthorizationUrl includes scopes, resource, and PKCE params", asy
     issuerUrl: "http://localhost:8080/realms/leio-code",
     clientId: "leio-code-apps-sdk",
     redirectUri: "http://127.0.0.1:3333/callback",
+    resource: "http://127.0.0.1:3333/mcp",
     codeChallenge: "custom-challenge",
     prompt: "",
   });
@@ -71,15 +74,18 @@ test("buildPkceAuthorizationUrl includes scopes, resource, and PKCE params", asy
 
   const origFetch = globalThis.fetch;
   try {
-    globalThis.fetch = async () =>
-      new Response(JSON.stringify({ access_token: "tok-1" }), { status: 200 });
+    globalThis.fetch = async (_, options) => {
+      assert.equal(options.body.get("resource"), "http://127.0.0.1:3333/mcp");
+      assert.equal(options.redirect, "error");
+      return new Response(JSON.stringify({ access_token: "tok-1" }), { status: 200 });
+    };
     const okRes = await exchangeAuthorizationCode({
       issuerUrl: "http://localhost:8080/realms/leio-code",
       clientId: "client-1",
       clientSecret: "sec-1",
       redirectUri: "http://127.0.0.1:3333/callback",
       code: "code-1",
-      codeVerifier: "ver-1",
+      resource: "http://127.0.0.1:3333/mcp", codeVerifier: "ver-1",
     });
     assert.equal(okRes.access_token, "tok-1");
 
@@ -92,11 +98,32 @@ test("buildPkceAuthorizationUrl includes scopes, resource, and PKCE params", asy
           clientId: "client-1",
           redirectUri: "http://127.0.0.1:3333/callback",
           code: "code-1",
-          codeVerifier: "ver-1",
+          resource: "http://127.0.0.1:3333/mcp", codeVerifier: "ver-1",
         }),
       /Token exchange failed/,
     );
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("issuer binding uses the exact recorded issuer even for errors and unexpected iss", async () => {
+  const issuer = "https://id.example/realms/leio";
+  const document = {
+    issuer, authorization_endpoint: buildAuthorizationEndpoint(issuer), token_endpoint: buildTokenEndpoint(issuer),
+    code_challenge_methods_supported: ["S256"], authorization_response_iss_parameter_supported: true,
+  };
+  const authority = await loadIssuer(issuer, async () => Response.json(document));
+  const params = new URLSearchParams({ iss: issuer });
+  verifyIssuer(params, authority);
+  assert.throws(() => verifyIssuer(new URLSearchParams(), authority), /issuer/);
+  verifyIssuer(new URLSearchParams(), { issuer, requireIssuer: false });
+  for (const iss of [issuer + "/", issuer.replace("id", "ID"), issuer + "%20", ""]) {
+    const error = new URLSearchParams({ iss, error: "denied" });
+    assert.throws(() => verifyIssuer(error, { issuer, requireIssuer: false }), /issuer/);
+  }
+  params.append("iss", issuer);
+  assert.throws(() => verifyIssuer(params, authority), /issuer/);
+  await assert.rejects(loadIssuer(issuer, async () => Response.json({ ...document, issuer: issuer + "/" })));
+  await assert.rejects(loadIssuer(issuer, async () => Response.json({ ...document, code_challenge_methods_supported: [] })));
 });

@@ -12,16 +12,25 @@
 //!   case-sensitive hits on paths and symbols—high precision for concrete edits.
 //! - **Path-segment boost** when a task term equals a directory or file stem (one extension strip).
 //! - **Reciprocal Rank Fusion (RRF)** across path / symbol / config layers (hybrid retrieval fusion).
-//! - Optional **graph proximity** when `.leio-code/exports/code-graph-v1/query-cache.json` is
-//!   present—marks neighbors of top seeds via import and call edges (no synchronous graph
-//!   rebuild). Proximity is indirect evidence and never changes a score.
+//! - Optional **graph proximity** uses a current export to mark import and call neighbors
+//!   of top seeds. Only diff mode can refresh the graph. Proximity never changes a score.
+//! - For descriptive queries, matching multiple terms in a bounded source prefix can
+//!   promote an already-ranked file. Explicit references and scoped tasks take precedence.
+//! - A local LeJEPA encoder and term postings rerank general context. Scoped and diff
+//!   requests use the encoder only within exact score ties.
 //! - Ties break on **graph proximity**, then **newer `modified_unix_ms`**, then path order.
 
 mod companions;
+mod encoder;
+mod graph;
+mod layout;
+mod olaya;
+mod plan;
+mod platonic;
+mod source;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Instant;
@@ -30,10 +39,10 @@ use rayon::prelude::*;
 use regex::Regex;
 use serde_json::{Value, json};
 
+use self::graph::ContextGraph;
+pub use self::platonic::ContextCodec;
 use crate::capabilities::capabilities_with_doctors;
-use crate::code_graph::CodeGraphQueryCache;
 use crate::doctors::utils::query_id;
-use crate::graph_query::try_load_graph_query_cache;
 use crate::model::{
     DeployTargetRecord, EvidenceItem, FileRecord, QueryEnvelope, RedisKeyOccurrence, RepoIndex,
     SymbolOccurrence,
@@ -76,6 +85,7 @@ const MAX_DISCOVERY_DOC_BYTES: u64 = 512 * 1024;
 #[derive(Debug, Clone, Copy)]
 struct IntentHints {
     wants_tests: bool,
+    wants_benchmarks: bool,
     wants_deploy: bool,
     wants_frontend: bool,
     wants_security: bool,
@@ -104,6 +114,17 @@ struct ScoredFile {
     symbols: Vec<Value>,
     env_vars: Vec<Value>,
     redis_keys: Vec<Value>,
+}
+
+impl ScoredFile {
+    fn rank_order(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .score
+            .cmp(&self.score)
+            .then_with(|| other.graph_proximity.cmp(&self.graph_proximity))
+            .then_with(|| other.modified_unix_ms.cmp(&self.modified_unix_ms))
+            .then_with(|| self.path.cmp(&other.path))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -141,6 +162,7 @@ struct ExplicitReferences {
     paths: HashMap<String, Vec<std::ops::Range<usize>>>,
     names: HashSet<String>,
     qualified_names: HashSet<String>,
+    literal_tokens: HashSet<String>,
 }
 
 impl ExplicitReferences {
@@ -150,12 +172,14 @@ impl ExplicitReferences {
         });
         let mut refs = Self::default();
         for captures in REFERENCES.captures_iter(task) {
+            let matched = captures.get(0).unwrap();
             let quoted = captures.get(1);
-            let token = quoted.unwrap_or_else(|| captures.get(0).unwrap()).as_str();
+            let token = quoted.unwrap_or(matched).as_str();
             let token = token.trim_end_matches(['.', ':']);
             if token.is_empty() {
                 continue;
             }
+            refs.literal_tokens.insert(token.to_owned());
             if token.contains(['/', '\\', '.']) || quoted.is_some() {
                 let token = token
                     .rsplit_once(':')
@@ -167,15 +191,22 @@ impl ExplicitReferences {
                 refs.paths
                     .entry(path.strip_prefix("./").unwrap_or(&path).to_owned())
                     .or_default()
-                    .push(captures.get(0).unwrap().range());
+                    .push(matched.range());
             }
             if quoted.is_some()
+                || task[matched.end()..].starts_with("()")
                 || token.contains('_')
                 || token.contains("::")
                 || token.contains('.')
                 || token.bytes().skip(1).any(|ch| ch.is_ascii_uppercase())
                     && token.bytes().any(|ch| ch.is_ascii_lowercase())
             {
+                // An explicit call such as parse() can be an all-lowercase
+                // name. Backticks include the parentheses in the capture.
+                let token = token.strip_suffix("()").unwrap_or(token);
+                if token.is_empty() {
+                    continue;
+                }
                 refs.names.insert(token.to_owned());
                 if let Some(qualified) = qualified_symbol_key(token) {
                     refs.qualified_names.insert(qualified.into_owned());
@@ -239,12 +270,13 @@ impl ExplicitReferences {
 
 /// A commit scope is a component hint. A path written as a directory is a
 /// stronger hint. Neither overrides a named file or definition.
+/// Return whether a scope matched so source evidence is counted only once.
 fn apply_component_hints(
     files: &mut [ScoredFile],
     root: &Path,
     task: &str,
     references: &ExplicitReferences,
-) {
+) -> bool {
     static SCOPE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?ix)(?:^[a-z][a-z0-9_-]*\(([a-z0-9_./-]+)\)!?:\s|\bin\s+(?:the\s+)?([a-z0-9_./-]+)\s+(?:module|component|package|directory)\b)").expect("valid component scope")
     });
@@ -254,7 +286,7 @@ fn apply_component_hints(
         .and_then(|c| c.get(1).or_else(|| c.get(2)))
         .map(|m| m.as_str());
     if scope.is_none() && references.paths.is_empty() {
-        return;
+        return false;
     }
     let mut scoped = Vec::new();
     let best = files.first().map_or(0, |f| f.score);
@@ -289,7 +321,7 @@ fn apply_component_hints(
         }
     }
     if scoped.is_empty() {
-        return;
+        return false;
     }
     if let Some(captures) = captures {
         let marker = captures.get(0).unwrap();
@@ -316,22 +348,13 @@ fn apply_component_hints(
         }
     }
     files.sort_by_key(|f| std::cmp::Reverse(f.score));
+    true
 }
 
 fn scoped_source_hits(root: &Path, path: &str, terms: &HashSet<String>) -> usize {
-    let Ok(path) = root.join(path).canonicalize() else {
+    let Some(bytes) = source::prefix(root, Path::new(path), 96 * 1024) else {
         return 0;
     };
-    if !path.starts_with(root) || !path.is_file() {
-        return 0;
-    }
-    let Ok(file) = fs::File::open(path) else {
-        return 0;
-    };
-    let mut bytes = Vec::new();
-    if file.take(96 * 1024).read_to_end(&mut bytes).is_err() || bytes.contains(&0) {
-        return 0;
-    }
     normalize_token_boundaries(&String::from_utf8_lossy(&bytes))
         .split_ascii_whitespace()
         .filter(|term| terms.contains(*term))
@@ -435,7 +458,7 @@ pub fn build_context_bundle(
 /// Discover modified, staged, or untracked repo-relative file paths from `git status --porcelain`.
 pub fn discover_working_tree_changed_files(root: &Path) -> Vec<String> {
     let Ok(out) = std::process::Command::new("git")
-        .args(["status", "--porcelain", "-uall"])
+        .args(["status", "--porcelain=v1", "-z", "-uall"])
         .current_dir(root)
         .output()
     else {
@@ -446,17 +469,16 @@ pub fn discover_working_tree_changed_files(root: &Path) -> Vec<String> {
     }
     let mut seen = BTreeSet::new();
     let mut paths = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if line.len() < 4 {
+    let mut records = out.stdout.split(|&byte| byte == 0);
+    while let Some(record) = records.next() {
+        if record.len() < 4 {
             continue;
         }
-        let raw_path = line[3..].trim();
-        let target = raw_path
-            .rsplit_once(" -> ")
-            .map(|(_, right)| right)
-            .unwrap_or(raw_path)
-            .trim_matches('"')
-            .to_string();
+        // In -z format the destination comes first, followed by a separate source field.
+        if record[..2].iter().any(|byte| matches!(byte, b'R' | b'C')) {
+            records.next();
+        }
+        let target = String::from_utf8_lossy(&record[3..]).into_owned();
         if !target.is_empty() && !target.starts_with(".leio-code/") && seen.insert(target.clone()) {
             paths.push(target);
         }
@@ -538,6 +560,66 @@ pub fn build_context_bundle_with_options(
     full: bool,
     diff: bool,
 ) -> QueryEnvelope {
+    build_context_bundle_with_codec(
+        index,
+        root,
+        task,
+        limit,
+        full,
+        diff,
+        ContextCodec::from_env(),
+    )
+}
+
+/// Rank a single request with an explicit codec, without changing process state.
+pub fn build_context_bundle_with_codec(
+    index: &RepoIndex,
+    root: &Path,
+    task: &str,
+    limit: usize,
+    full: bool,
+    diff: bool,
+    codec: ContextCodec,
+) -> QueryEnvelope {
+    context_for(
+        index,
+        root,
+        task,
+        ContextSettings {
+            limit,
+            full,
+            diff,
+            codec,
+            read_budget: None,
+            test_slots: None,
+        },
+    )
+}
+
+/// Reading is opt-in. A byte budget never changes the ordinary ranked list.
+pub struct ContextSettings {
+    pub limit: usize,
+    pub full: bool,
+    pub diff: bool,
+    pub codec: ContextCodec,
+    pub read_budget: Option<u32>,
+    pub test_slots: Option<u8>,
+}
+
+pub fn context_for(
+    index: &RepoIndex,
+    root: &Path,
+    task: &str,
+    settings: ContextSettings,
+) -> QueryEnvelope {
+    let ContextSettings {
+        limit,
+        full,
+        diff,
+        codec,
+        read_budget,
+        test_slots,
+    } = settings;
     let started = Instant::now();
     let limit = limit.clamp(1, 40);
     let changed_files = if diff {
@@ -583,15 +665,12 @@ pub fn build_context_bundle_with_options(
     }
 
     let task_lc = task.to_ascii_lowercase();
-    let idf = sparse_token_idf(index, &task_tokens);
+    let ablation = active_context_ablation();
+    let idf = sparse_token_idf(index, &task_tokens, ablation);
     let intents = classify_intents(&task_lc, &task_tokens);
     let identifier_needles = extract_identifier_needles(task);
 
-    let ablation = active_context_ablation();
-    let references = if matches!(
-        ablation,
-        ContextAblation::Full | ContextAblation::NoPlaybook
-    ) {
+    let references = if ablation.uses_role_priors() {
         ExplicitReferences::from_task(requested_task)
     } else {
         ExplicitReferences::default()
@@ -601,10 +680,8 @@ pub fn build_context_bundle_with_options(
         ContextAblation::PathOnly | ContextAblation::AstSymbolOnly
     ) {
         None
-    } else if diff {
-        crate::graph_query::ensure_or_load_graph_query_cache(index, root)
     } else {
-        try_load_graph_query_cache(root)
+        ContextGraph::load(index, root, diff)
     };
     let description = if diff {
         None
@@ -637,12 +714,18 @@ pub fn build_context_bundle_with_options(
         rank_needles.as_ref().unwrap_or(&identifier_needles),
         &references,
         graph_cache.as_ref(),
-    );
-    if matches!(
         ablation,
-        ContextAblation::Full | ContextAblation::NoPlaybook
-    ) {
-        apply_component_hints(&mut files, root, requested_task, &references);
+    );
+    let use_encoder = ablation.uses_role_priors() && codec.uses_encoder();
+    let mut constrained = diff;
+    let mut codec_bonuses = 0;
+    if ablation.uses_role_priors() {
+        let scoped = apply_component_hints(&mut files, root, requested_task, &references);
+        constrained |= scoped;
+        if !constrained {
+            codec_bonuses = platonic::rerank(&mut files, index, rank_text, codec);
+            source::rerank(&mut files, root, rank_terms, &references, ablation);
+        }
     }
     let initial_ranks = trace_enabled.then(|| {
         files
@@ -692,14 +775,7 @@ pub fn build_context_bundle_with_options(
                 let semantic_source = result.semantic_source.as_str();
                 if !result.hits.is_empty() {
                     apply_local_node_hits(&mut files, &result);
-                    files.sort_by(|left, right| {
-                        right
-                            .score
-                            .cmp(&left.score)
-                            .then_with(|| right.graph_proximity.cmp(&left.graph_proximity))
-                            .then_with(|| right.modified_unix_ms.cmp(&left.modified_unix_ms))
-                            .then_with(|| left.path.cmp(&right.path))
-                    });
+                    files.sort_by(ScoredFile::rank_order);
                 }
                 semantic_source
             })
@@ -825,24 +901,10 @@ pub fn build_context_bundle_with_options(
             boosted |= added > 0;
         }
         if boosted {
-            files.sort_by(|left, right| {
-                right
-                    .score
-                    .cmp(&left.score)
-                    .then_with(|| right.graph_proximity.cmp(&left.graph_proximity))
-                    .then_with(|| right.modified_unix_ms.cmp(&left.modified_unix_ms))
-                    .then_with(|| left.path.cmp(&right.path))
-            });
+            files.sort_by(ScoredFile::rank_order);
         }
     } else if diff {
-        files.sort_by(|left, right| {
-            right
-                .score
-                .cmp(&left.score)
-                .then_with(|| right.graph_proximity.cmp(&left.graph_proximity))
-                .then_with(|| right.modified_unix_ms.cmp(&left.modified_unix_ms))
-                .then_with(|| left.path.cmp(&right.path))
-        });
+        files.sort_by(ScoredFile::rank_order);
     }
     let related_path =
         if !diff && residual.is_some() && !named_paths.is_empty() && !targeted_slots_full {
@@ -894,17 +956,80 @@ pub fn build_context_bundle_with_options(
         }
         files.sort_by_key(|file| std::cmp::Reverse(file.score));
     }
+    let (encoder_receipt, pool) = use_encoder
+        .then(|| {
+            encoder::rerank(
+                &mut files,
+                index,
+                root,
+                encoder::Request {
+                    query: rank_text,
+                    limit,
+                    codec,
+                    constrained,
+                    graph: graph_cache.as_ref(),
+                    idf: &idf,
+                    ablation,
+                },
+            )
+        })
+        .unzip();
+    let read_plan = read_budget.map(|bytes| {
+        let request = plan::Request {
+            task: requested_task,
+            references: &references,
+            budget: bytes.min(131_072) as usize,
+            limit,
+            slots: test_slots.map_or(limit / 3, usize::from).min(4),
+            terms: rank_terms,
+            project: ablation != ContextAblation::NoOlaya,
+            equal: ablation == ContextAblation::EqualShare,
+        };
+        let graph = pool
+            .as_ref()
+            .and_then(Option::as_ref)
+            .filter(|_| !constrained && codec == ContextCodec::Lejepa);
+        request.build(root, index, &files, graph)
+    });
+    drop(pool);
     // The benchmark joins these rows with hidden labels only after retrieval.
     // Leave this opt-in trace out of ordinary CLI and MCP responses.
     let candidate_trace = initial_ranks.as_ref().map(|ranks| files.iter().enumerate().map(|(i, f)| {
         let stage = if ranks.contains_key(&f.path) { "initial_ranking" }
             else if before_playbook.as_ref().is_some_and(|paths| paths.contains(&f.path)) { "companion_or_diff" }
             else if related_path.as_ref().is_some_and(|p| p == &f.path) { "resolved_relationship" }
+            else if f.reasons.contains(encoder::OPENING_REASON) { "opening_line" }
+            else if use_encoder && f.reasons.iter().any(|r|r.starts_with("source terms ")) { "code_encoder" }
             else { "playbook" };
         json!({"path": f.path, "initial_rank": ranks.get(&f.path), "rank_before_cutoff": i+1,
                "first_stage": stage, "evidence": f.reasons})
     }).collect::<Vec<_>>());
     files.truncate(limit);
+    // Line-only anchors remain usable by older clients. Disambiguate the bounded
+    // suggestions using the full file inventory, including unranked declarations.
+    for file in &mut files {
+        if file.symbols.is_empty() {
+            continue;
+        }
+        if let Some(record) = index.files.iter().find(|row| row.path == file.path) {
+            for symbol in &mut file.symbols {
+                let Some(line) = symbol["line"].as_u64() else {
+                    continue;
+                };
+                let on_line = || record.symbols.iter().filter(|row| row.line as u64 == line);
+                if on_line().nth(1).is_some() {
+                    let name = symbol["name"].as_str();
+                    let unique_name = on_line()
+                        .filter(|row| Some(row.name.as_str()) == name)
+                        .count()
+                        == 1;
+                    symbol["anchor_selection"] =
+                        json!(if unique_name { "named" } else { "inventory" });
+                }
+            }
+        }
+    }
+
     let symbols = rank_symbols(
         index,
         &task_tokens,
@@ -952,7 +1077,16 @@ pub fn build_context_bundle_with_options(
         full,
     );
     let execution_loop = execution_loop(&tests_to_run, &doctor_suggestions, &graph_queries);
-    let selection_policy = selection_policy(limit, files.len(), intents);
+    let mut selection_policy = selection_policy(limit, files.len(), intents);
+    if codec.uses_encoder() {
+        selection_policy["codec"] = encoder_receipt
+            .unwrap_or_else(|| json!({"requested":codec,"status":"bypassed","files_with_bonus":0}));
+    } else if codec != ContextCodec::Off {
+        selection_policy["codec"] = json!({
+            "requested": codec,
+            "files_with_bonus": codec_bonuses,
+        });
+    }
 
     if files.is_empty() && symbols.is_empty() && env_vars.is_empty() && redis_keys.is_empty() {
         warnings.push("no indexed files or entities matched the task; try a more specific symbol, path, env var, Redis key, or API route".to_string());
@@ -1049,6 +1183,9 @@ pub fn build_context_bundle_with_options(
     if let Some(trace) = candidate_trace {
         bundle["candidate_trace"] = json!(trace);
     }
+    if let Some(plan) = read_plan {
+        bundle["read_plan"] = plan;
+    }
     if diff {
         bundle["diff_summary"] = json!({
             "changed_files": changed_files,
@@ -1142,26 +1279,51 @@ fn scored_file_json(file: &ScoredFile, full: bool) -> Value {
     }
 }
 
-fn sparse_token_idf(index: &RepoIndex, task_tokens: &[String]) -> HashMap<String, f64> {
-    let n = index.files.len().max(1) as f64;
-    let mut weights = HashMap::new();
-    for token in task_tokens {
-        let tl = token.as_str();
-        let df = index
-            .files
-            .iter()
-            .filter(|file| {
-                file.path.to_ascii_lowercase().contains(tl)
-                    || file
-                        .symbols
-                        .iter()
-                        .any(|symbol| symbol.name.to_ascii_lowercase().contains(tl))
-            })
-            .count() as f64;
-        let idf = 1.0 + ((n + 1.0) / (df + 1.0)).ln();
-        weights.insert(token.clone(), idf.min(3.5));
+fn sparse_token_idf(
+    index: &RepoIndex,
+    task_tokens: &[String],
+    ablation: ContextAblation,
+) -> HashMap<String, f64> {
+    if task_tokens.is_empty() {
+        return HashMap::new();
     }
-    weights
+    // Each field used to be lowercased once per query term. Reuse one buffer
+    // per document. The separator cannot occur inside a normalized task token.
+    let mut document = String::new();
+    let mut frequencies = vec![0usize; task_tokens.len()];
+    for file in &index.files {
+        document.clear();
+        // Single-channel controls must also exclude the other field from IDF.
+        if ablation != ContextAblation::AstSymbolOnly {
+            document.push_str(&file.path);
+        }
+        if ablation != ContextAblation::PathOnly {
+            for symbol in &file.symbols {
+                document.push('\0');
+                document.push_str(&symbol.name);
+            }
+        }
+        document.make_ascii_lowercase();
+        for (term, count) in task_tokens.iter().zip(&mut frequencies) {
+            *count += usize::from(document.contains(term.as_str()));
+        }
+    }
+    let n = index.files.len().max(1) as f64;
+    task_tokens
+        .iter()
+        .zip(frequencies)
+        .map(|(token, df)| {
+            let idf = 1.0 + ((n + 1.0) / (df as f64 + 1.0)).ln();
+            (token.clone(), idf.min(3.5))
+        })
+        .collect()
+}
+
+fn benchmark_term(token: &str) -> bool {
+    matches!(
+        token,
+        "bench" | "benches" | "benchmark" | "benchmarks" | "benchmarking"
+    )
 }
 
 fn classify_intents(task_lc: &str, tokens: &[String]) -> IntentHints {
@@ -1174,8 +1336,10 @@ fn classify_intents(task_lc: &str, tokens: &[String]) -> IntentHints {
             || set.contains("pytest")
             || set.contains("e2e")
             || task_lc.contains("unit test")
+            || task_lc.contains("code coverage")
             || task_lc.contains("ci ")
             || task_lc.contains("playwright"),
+        wants_benchmarks: tokens.iter().any(|token| benchmark_term(token)),
         wants_deploy: set.contains("docker")
             || set.contains("deploy")
             || set.contains("kubernetes")
@@ -1203,7 +1367,12 @@ fn classify_intents(task_lc: &str, tokens: &[String]) -> IntentHints {
 }
 
 fn intent_path_bonus(path: &str, hints: IntentHints) -> (i64, Vec<&'static str>) {
-    let p = path.to_ascii_lowercase();
+    if !(hints.wants_tests || hints.wants_deploy || hints.wants_frontend || hints.wants_security) {
+        return (0, Vec::new());
+    }
+    // Treat a root-level directory like the same directory inside a package.
+    let mut p = format!("/{path}");
+    p.make_ascii_lowercase();
     let mut bonus = 0i64;
     let mut tags = Vec::new();
 
@@ -1295,7 +1464,11 @@ fn identifier_needle_path_bonus(file: &FileRecord, needles: &[String]) -> i64 {
     bonus.min(80)
 }
 
-fn identifier_needle_symbol_bonus(file: &FileRecord, needles: &[String]) -> i64 {
+fn identifier_needle_symbol_bonus(
+    file: &FileRecord,
+    needles: &[String],
+    include_config: bool,
+) -> i64 {
     if needles.is_empty() {
         return 0;
     }
@@ -1308,10 +1481,11 @@ fn identifier_needle_symbol_bonus(file: &FileRecord, needles: &[String]) -> i64 
         {
             bonus += 30;
         }
-        if file
-            .env_vars
-            .iter()
-            .any(|env| env.name.contains(needle.as_str()))
+        if include_config
+            && file
+                .env_vars
+                .iter()
+                .any(|env| env.name.contains(needle.as_str()))
         {
             bonus += 22;
         }
@@ -1323,6 +1497,9 @@ fn intent_route_labels(intents: IntentHints) -> Vec<&'static str> {
     let mut routes = Vec::new();
     if intents.wants_tests {
         routes.push("tests_specs_ci");
+    }
+    if intents.wants_benchmarks {
+        routes.push("benchmarks");
     }
     if intents.wants_deploy {
         routes.push("deploy_docker_ops");
@@ -1356,7 +1533,7 @@ fn retrieval_signals(
             json!("Run `leio-code export code-graph` from the repo root (after `leio-code index`) to populate `.leio-code/exports/code-graph-v1/query-cache.json` and let import + call-chain proximity order otherwise-tied context candidates.")
         },
         "reading_order": "Prefer files_to_read from the top down; truncate from the bottom if you must save tokens—later rows are weaker priors (mitigates lost-in-the-middle when consumers clip context).",
-        "signal_stack": "lexical_sparse_idf · identifier_needles · intent_path_routes · path_segment_stem · rrf_path_symbol_config_layers · graph_import_proximity · graph_callchain_proximity_optional · ace_playbook_co_edits · mtime_tiebreak",
+        "signal_stack": "lexical_sparse_idf · identifier_needles · intent_path_routes · path_segment_stem · rrf_path_symbol_config_layers · graph_import_proximity · graph_callchain_proximity_optional · bounded_source_terms · ace_playbook_co_edits · mtime_tiebreak",
     })
 }
 
@@ -1386,7 +1563,7 @@ fn assign_dense_ranks(scores: &[i64]) -> Vec<i64> {
     ranks
 }
 
-fn graph_neighbor_paths(cache: &CodeGraphQueryCache, seeds: &[String]) -> HashSet<String> {
+fn graph_neighbor_paths(cache: &ContextGraph, seeds: &[String]) -> HashSet<String> {
     let mut out = HashSet::new();
     for seed in seeds {
         if let Some(imps) = cache.importers_by_target_path.get(seed.as_str()) {
@@ -1416,7 +1593,7 @@ fn graph_neighbor_paths(cache: &CodeGraphQueryCache, seeds: &[String]) -> HashSe
 /// methods such as `run`, `name` or `description` collide across a hundred files and turn
 /// proximity into a near-random sample of the tree.
 fn graph_symbol_edge_paths(
-    cache: &CodeGraphQueryCache,
+    cache: &ContextGraph,
     top_files: &[&ScoredFile],
     mut symbol_budget: usize,
 ) -> HashSet<String> {
@@ -1470,7 +1647,7 @@ fn graph_symbol_edge_paths(
 
 fn finalize_file_ranking(
     mut rows: Vec<(ScoredFile, LayeredScore)>,
-    graph_cache: Option<&CodeGraphQueryCache>,
+    graph_cache: Option<&ContextGraph>,
 ) -> Vec<ScoredFile> {
     let n = rows.len();
     if n == 0 {
@@ -1549,14 +1726,7 @@ fn finalize_file_ranking(
             // in this function is silently dropped by the next sort.
             file.graph_proximity = tier;
         }
-        rows.sort_by(|(left, _), (right, _)| {
-            right
-                .score
-                .cmp(&left.score)
-                .then_with(|| right.graph_proximity.cmp(&left.graph_proximity))
-                .then_with(|| right.modified_unix_ms.cmp(&left.modified_unix_ms))
-                .then_with(|| left.path.cmp(&right.path))
-        });
+        rows.sort_by(|(left, _), (right, _)| left.rank_order(right));
     }
 
     rows.into_iter().map(|(file, _)| file).collect()
@@ -1572,7 +1742,8 @@ fn rank_files(
     intents: IntentHints,
     identifier_needles: &[String],
     references: &ExplicitReferences,
-    graph_cache: Option<&CodeGraphQueryCache>,
+    graph_cache: Option<&ContextGraph>,
+    ablation: ContextAblation,
 ) -> Vec<ScoredFile> {
     let compounds = compound_path_tokens(task);
     let rows: Vec<_> = index
@@ -1588,6 +1759,7 @@ fn rank_files(
                 intents,
                 identifier_needles,
                 references,
+                ablation,
             )
         })
         .collect();
@@ -1601,43 +1773,75 @@ fn score_file(
     compounds: &[String],
     limit: usize,
     idf: &HashMap<String, f64>,
-    intents: IntentHints,
+    mut intents: IntentHints,
     identifier_needles: &[String],
     references: &ExplicitReferences,
+    ablation: ContextAblation,
 ) -> Option<(ScoredFile, LayeredScore)> {
-    let mut path_layer = match_score_idf(task_tokens, &file.path, 12, idf);
+    let paths_enabled = ablation != ContextAblation::AstSymbolOnly;
+    let symbols_enabled = ablation != ContextAblation::PathOnly;
+    let config_enabled = paths_enabled && symbols_enabled;
     let mut reasons = BTreeSet::new();
-    if path_layer > 0 {
-        reasons.insert("path matches task terms (IDF-weighted)".to_string());
-    }
+    let mut path_layer = 0;
+    let mut path_needles = 0;
+    if paths_enabled {
+        path_layer = match_score_idf(task_tokens, &file.path, 12, idf);
+        if path_layer > 0 {
+            reasons.insert("path matches task terms (IDF-weighted)".to_string());
+        }
 
-    let seg_bonus = path_segment_match_bonus(task_tokens, compounds, &file.path);
-    if seg_bonus > 0 {
-        path_layer += seg_bonus;
-        reasons.insert("task term matches a path segment (directory or file stem)".to_string());
-    }
+        let seg_bonus = path_segment_match_bonus(task_tokens, compounds, &file.path);
+        if seg_bonus > 0 {
+            path_layer += seg_bonus;
+            reasons.insert("task term matches a path segment (directory or file stem)".to_string());
+        }
 
-    let (intent_bonus, intent_tags) = intent_path_bonus(&file.path, intents);
-    if intent_bonus > 0 {
-        path_layer += intent_bonus;
-        reasons.insert(format!(
-            "intent-conditioned path boost ({})",
-            intent_tags.join(", ")
-        ));
-    }
+        let (intent_bonus, intent_tags) = intent_path_bonus(&file.path, intents);
+        if intent_bonus > 0 {
+            path_layer += intent_bonus;
+            reasons.insert(format!(
+                "intent-conditioned path boost ({})",
+                intent_tags.join(", ")
+            ));
+        }
 
-    let path_needles = identifier_needle_path_bonus(file, identifier_needles);
-    let sym_needles = identifier_needle_symbol_bonus(file, identifier_needles);
+        // Benchmark suites often live in test files. Keep their definitions
+        // eligible for the symbol channel without boosting unrelated tests.
+        if intents.wants_benchmarks
+            && file
+                .path
+                .to_ascii_lowercase()
+                .split(['/', '.', '-', '_'])
+                .any(benchmark_term)
+        {
+            path_layer += 18;
+            reasons.insert("intent-conditioned path boost (benchmarks)".to_string());
+            intents.wants_tests = true;
+        }
+
+        path_needles = identifier_needle_path_bonus(file, identifier_needles);
+        path_layer += path_needles;
+    }
+    let sym_needles = if symbols_enabled {
+        identifier_needle_symbol_bonus(file, identifier_needles, config_enabled)
+    } else {
+        0
+    };
     if path_needles > 0 || sym_needles > 0 {
-        reasons.insert(
-            "raw task identifiers (PascalCase / SCREAMING_SNAKE) match path, symbols, or env"
-                .to_string(),
-        );
+        let reason = match ablation {
+            ContextAblation::PathOnly => "raw task identifiers match path",
+            ContextAblation::AstSymbolOnly => "raw task identifiers match symbols",
+            _ => "raw task identifiers (PascalCase / SCREAMING_SNAKE) match path, symbols, or env",
+        };
+        reasons.insert(reason.to_string());
     }
-    path_layer += path_needles;
 
-    let mut symbols = file
-        .symbols
+    let definitions = if symbols_enabled {
+        &file.symbols[..]
+    } else {
+        &[]
+    };
+    let mut symbols = definitions
         .iter()
         .filter_map(|symbol| {
             let symbol_score = match_score_idf(task_tokens, &symbol.name, 14, idf)
@@ -1646,28 +1850,15 @@ fn score_file(
             if symbol_score == 0 && !exact {
                 return None;
             }
-            Some((
-                (exact, symbol_score),
-                json!({
-                    "name": &symbol.name,
-                    "kind": symbol.kind.as_str(),
-                    "line": symbol.line,
-                }),
-            ))
+            Some(((exact, symbol_score), symbol))
         })
         .collect::<Vec<_>>();
     symbols.sort_by_key(|right| std::cmp::Reverse(right.0));
 
-    let ablation = active_context_ablation();
     let mut symbol_layer = sym_needles;
     if let Some(((_, symbol_score), _)) = symbols.first() {
         let mut combined_sym_score = *symbol_score;
-        if matches!(
-            ablation,
-            ContextAblation::Full | ContextAblation::NoPlaybook
-        ) && symbols.len() >= 2
-            && task_tokens.len() >= 2
-        {
+        if ablation.uses_role_priors() && symbols.len() >= 2 && task_tokens.len() >= 2 {
             let prod_syms: Vec<&str> = file
                 .symbols
                 .iter()
@@ -1687,8 +1878,12 @@ fn score_file(
         reasons.insert("defines matching symbols".to_string());
     }
 
-    let mut env_vars = file
-        .env_vars
+    let (env, keys) = if config_enabled {
+        (file.env_vars.as_slice(), file.redis_keys.as_slice())
+    } else {
+        (&[][..], &[][..])
+    };
+    let mut env_vars = env
         .iter()
         .filter_map(|env| {
             let env_score = match_score_idf(task_tokens, &env.name, 12, idf);
@@ -1707,8 +1902,7 @@ fn score_file(
         .collect::<Vec<_>>();
     env_vars.sort_by_key(|right| std::cmp::Reverse(right.0));
 
-    let mut redis_keys = file
-        .redis_keys
+    let mut redis_keys = keys
         .iter()
         .filter_map(|key| {
             let key_score = match_score_idf(task_tokens, &key.key, 12, idf);
@@ -1737,29 +1931,21 @@ fn score_file(
         reasons.insert("touches matching Redis keys".to_string());
     }
 
-    match ablation {
-        ContextAblation::PathOnly => {
-            symbol_layer = 0;
-            config_layer = 0;
-        }
-        ContextAblation::AstSymbolOnly => {
-            config_layer = 0;
-        }
-        ContextAblation::NaiveRrf => {}
-        ContextAblation::NoPlaybook | ContextAblation::Full => {
-            if task_tokens.len() >= 2 && (path_layer > 0 || symbol_layer > 0 || config_layer > 0) {
-                apply_query_coverage_and_role_priors(
-                    file,
-                    task_tokens,
-                    idf,
-                    intents,
-                    &mut path_layer,
-                    &mut symbol_layer,
-                    &mut config_layer,
-                    &mut reasons,
-                );
-            }
-        }
+    if ablation.uses_role_priors()
+        && task_tokens.len() >= 2
+        && (path_layer > 0 || symbol_layer > 0 || config_layer > 0)
+    {
+        apply_query_coverage_and_role_priors(
+            file,
+            task_tokens,
+            idf,
+            intents,
+            references,
+            &mut path_layer,
+            &mut symbol_layer,
+            &mut config_layer,
+            &mut reasons,
+        );
     }
 
     let explicit_match = if references.paths.contains_key(&file.path) {
@@ -1794,7 +1980,13 @@ fn score_file(
             symbols: symbols
                 .into_iter()
                 .take(limit.min(5))
-                .map(|(_, value)| value)
+                .map(|(_, symbol)| {
+                    json!({
+                        "name": &symbol.name,
+                        "kind": symbol.kind.as_str(),
+                        "line": symbol.line,
+                    })
+                })
                 .collect(),
             env_vars: env_vars
                 .into_iter()
@@ -1818,6 +2010,17 @@ enum ContextAblation {
     AstSymbolOnly,
     NaiveRrf,
     NoPlaybook,
+    NoOlaya,
+    EqualShare,
+}
+
+impl ContextAblation {
+    fn uses_role_priors(self) -> bool {
+        matches!(
+            self,
+            Self::Full | Self::NoPlaybook | Self::NoOlaya | Self::EqualShare
+        )
+    }
 }
 
 fn active_context_ablation() -> ContextAblation {
@@ -1830,6 +2033,8 @@ fn active_context_ablation() -> ContextAblation {
         Some("ast_symbol_only") => ContextAblation::AstSymbolOnly,
         Some("naive_rrf") => ContextAblation::NaiveRrf,
         Some("no_playbook") => ContextAblation::NoPlaybook,
+        Some("no_olaya") => ContextAblation::NoOlaya,
+        Some("equal_share") => ContextAblation::EqualShare,
         _ => ContextAblation::Full,
     }
 }
@@ -1837,6 +2042,7 @@ fn active_context_ablation() -> ContextAblation {
 fn is_test_like_file_path(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
     p.starts_with("tests/")
+        || p.starts_with("test/")
         || p.contains("/tests/")
         || p.contains("__tests__")
         || p.contains("/test/")
@@ -1860,18 +2066,12 @@ fn apply_query_coverage_and_role_priors(
     task_tokens: &[String],
     idf: &HashMap<String, f64>,
     intents: IntentHints,
+    references: &ExplicitReferences,
     path_layer: &mut i64,
     symbol_layer: &mut i64,
     config_layer: &mut i64,
     reasons: &mut BTreeSet<String>,
 ) {
-    if !intents.wants_tests && is_test_like_file_path(&file.path) {
-        *path_layer = (*path_layer + *symbol_layer / 3 + *config_layer / 3).max(1);
-        *symbol_layer = 0;
-        *config_layer = 0;
-        return;
-    }
-
     let (parent_dir, filename) = file
         .path
         .rsplit_once(['/', '\\'])
@@ -1895,6 +2095,21 @@ fn apply_query_coverage_and_role_priors(
             stem_matched_count += 1;
             stem_idf_sum += idf.get(token).copied().unwrap_or(1.0);
         }
+    }
+    if !intents.wants_tests && is_test_like_file_path(&file.path) {
+        // Keep tests in a single fusion channel for implementation queries.
+        // A topical filename corroborates the matching definitions, even
+        // when the task does not explicitly ask for tests.
+        let symbols = if stem_matched_count > 0 && *symbol_layer > 0 {
+            reasons.insert("task matches both test filename and definitions".into());
+            *symbol_layer
+        } else {
+            *symbol_layer / 3
+        };
+        *path_layer = (*path_layer + symbols + *config_layer / 3).max(1);
+        *symbol_layer = 0;
+        *config_layer = 0;
+        return;
     }
     let path_tokens = tokenize(&file.path);
     let mut path_distinct_covered = 0usize;
@@ -1978,11 +2193,19 @@ fn apply_query_coverage_and_role_priors(
                     | "port"
                     | "url"
                     | "bridge"
-                    | "vigoros"
                     | "session"
                     | "smoke"
             )
-        });
+        })
+        || (*config_layer > 0
+            && (file
+                .env_vars
+                .iter()
+                .any(|env| references.literal_tokens.contains(&env.name))
+                || file
+                    .redis_keys
+                    .iter()
+                    .any(|key| references.literal_tokens.contains(&key.key))));
 
     if distinct_covered >= 3 {
         let scale = if distinct_covered >= 5 && prod_sym_count <= 40 {
@@ -2051,23 +2274,39 @@ fn rank_symbols(
     references: &ExplicitReferences,
     playbook: Option<&crate::playbook::Playbook>,
 ) -> Vec<ScoredEntity> {
-    let mut entities = Vec::new();
-    let mut definitions = Vec::new();
-    for symbol in index.all_symbols() {
-        let exact = references.names_symbol(symbol);
-        if let Some(entity) = score_symbol(symbol, task_tokens, idf, exact) {
-            if exact {
-                definitions.push(entity);
-            } else {
-                entities.push(entity);
+    // Rank borrowed records before constructing JSON and evidence. A path
+    // match can otherwise allocate a full entity for every symbol in a file.
+    let mut matches = Vec::new();
+    let mut kinds = HashMap::new();
+    for file in &index.files {
+        let path_score = match_score_idf(task_tokens, &file.path, 5, idf);
+        for symbol in &file.symbols {
+            let exact = references.names_symbol(symbol);
+            let kind_score = *kinds
+                .entry(symbol.kind)
+                .or_insert_with(|| match_score_idf(task_tokens, symbol.kind.as_str(), 4, idf));
+            let score =
+                match_score_idf(task_tokens, &symbol.name, 16, idf) + kind_score + path_score;
+            if score != 0 || exact {
+                matches.push((exact, score, symbol));
             }
         }
     }
+    // Stable ties preserve declaration order within a path.
+    matches.sort_by_key(|&(exact, score, symbol)| {
+        (std::cmp::Reverse((exact, score)), symbol.path.as_str())
+    });
+    let mut definitions = Vec::new();
+    let mut entities = Vec::new();
+    for (exact, score, symbol) in matches.into_iter().take(limit) {
+        let group = if exact {
+            &mut definitions
+        } else {
+            &mut entities
+        };
+        group.push(symbol_entity(symbol, score));
+    }
     // History reorders the retained symbols within each group.
-    sort_entities(&mut definitions);
-    definitions.truncate(limit);
-    sort_entities(&mut entities);
-    entities.truncate(limit - definitions.len());
     if let Some(pb) = playbook
         && !pb.query_counts.is_empty()
     {
@@ -2102,19 +2341,8 @@ fn rank_symbols(
     definitions
 }
 
-fn score_symbol(
-    symbol: &SymbolOccurrence,
-    task_tokens: &[String],
-    idf: &HashMap<String, f64>,
-    exact: bool,
-) -> Option<ScoredEntity> {
-    let score = match_score_idf(task_tokens, &symbol.name, 16, idf)
-        + match_score_idf(task_tokens, symbol.kind.as_str(), 4, idf)
-        + match_score_idf(task_tokens, &symbol.path, 5, idf);
-    if score == 0 && !exact {
-        return None;
-    }
-    Some(ScoredEntity {
+fn symbol_entity(symbol: &SymbolOccurrence, score: i64) -> ScoredEntity {
+    ScoredEntity {
         score,
         value: json!({
             "name": &symbol.name,
@@ -2130,7 +2358,7 @@ fn score_symbol(
             line: Some(symbol.line),
             detail: format!("score={score} {} {}", symbol.kind.as_str(), symbol.name),
         },
-    })
+    }
 }
 
 fn rank_env_vars(
@@ -3026,34 +3254,42 @@ fn match_score_idf(
     exact_weight: i64,
     idf: &HashMap<String, f64>,
 ) -> i64 {
-    let candidate_tokens = tokenize(candidate);
-    if candidate_tokens.is_empty() || task_tokens.is_empty() {
+    if task_tokens.is_empty() {
         return 0;
     }
-
-    let candidate_set = candidate_tokens
-        .iter()
-        .map(String::as_str)
-        .collect::<HashSet<_>>();
-    let candidate_lower = candidate.to_ascii_lowercase();
+    // Most candidates are short identifiers. Borrow their normalized
+    // components instead of allocating a String per word and a hash table.
+    let normalized = normalize_token_boundaries(candidate);
+    let candidate_tokens: Vec<_> = normalized
+        .split_ascii_whitespace()
+        .filter(|token| token.len() >= 2 && !STOP_WORDS.contains(token))
+        .collect();
+    if candidate_tokens.is_empty() {
+        return 0;
+    }
+    let mut candidate_lower = None;
     let mut score = 0i64;
 
     for token in task_tokens {
         let token_str = token.as_str();
-        let mult = idf.get(token).copied().unwrap_or(1.0);
-        let base = if candidate_set.contains(token_str) {
+        let base = if candidate_tokens.contains(&token_str) {
             exact_weight
         } else if candidate_tokens
             .iter()
             .any(|candidate_token| fuzzy_token_match(token_str, candidate_token))
         {
             exact_weight / 2
-        } else if token_str.len() >= 4 && candidate_lower.contains(token_str) {
+        } else if token_str.len() >= 4
+            && candidate_lower
+                .get_or_insert_with(|| candidate.to_ascii_lowercase())
+                .contains(token_str)
+        {
             exact_weight / 3
         } else {
             0
         };
         if base != 0 {
+            let mult = idf.get(token).copied().unwrap_or(1.0);
             score += (base as f64 * mult).round() as i64;
         }
     }
@@ -3069,13 +3305,7 @@ fn fuzzy_token_match(left: &str, right: &str) -> bool {
         return true;
     }
     if left.len() >= 6 && right.len() >= 6 {
-        let common = left
-            .as_bytes()
-            .iter()
-            .zip(right.as_bytes())
-            .take_while(|(a, b)| a == b)
-            .count();
-        return common >= 5;
+        return left.as_bytes()[..5] == right.as_bytes()[..5];
     }
     false
 }
@@ -3087,19 +3317,31 @@ fn task_tokens(task: &str) -> Vec<String> {
     tokens
 }
 
+/// Keep query tokenization and whole-word matches in source in sync.
+/// Split HTTPServer at S. Requiring two letters on each side of the
+/// acronym transition avoids splitting OAuth, IPv6 or plural APIs.
+fn case_boundary(text: &[u8], at: usize) -> bool {
+    at > 0
+        && text[at].is_ascii_uppercase()
+        && (text[at - 1].is_ascii_lowercase()
+            || text[at - 1].is_ascii_digit()
+            || (at >= 2
+                && text[at - 1].is_ascii_uppercase()
+                && text[at - 2].is_ascii_uppercase()
+                && text.get(at + 1).is_some_and(u8::is_ascii_lowercase)
+                && text.get(at + 2).is_some_and(u8::is_ascii_lowercase)))
+}
+
 fn normalize_token_boundaries(value: &str) -> String {
     let mut normalized = String::with_capacity(value.len());
-    let mut previous_was_lower_or_digit = false;
-    for ch in value.chars() {
+    for (at, ch) in value.char_indices() {
         if ch.is_ascii_alphanumeric() {
-            if ch.is_ascii_uppercase() && previous_was_lower_or_digit {
+            if case_boundary(value.as_bytes(), at) {
                 normalized.push(' ');
             }
             normalized.push(ch.to_ascii_lowercase());
-            previous_was_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
         } else {
             normalized.push(' ');
-            previous_was_lower_or_digit = false;
         }
     }
 
@@ -3575,7 +3817,7 @@ mod tests {
             k8s_configmaps: Vec::new(),
         };
         let tokens = task_tokens("marker");
-        let idf = sparse_token_idf(&index, &tokens);
+        let idf = sparse_token_idf(&index, &tokens, ContextAblation::Full);
         let intents = classify_intents("marker", &tokens);
         let needles = extract_identifier_needles("marker");
         let ranked = rank_files(
@@ -3588,6 +3830,7 @@ mod tests {
             &needles,
             &ExplicitReferences::default(),
             None,
+            ContextAblation::Full,
         );
         assert_eq!(ranked.len(), 2);
         assert_eq!(ranked[0].path, "z/new.rs");
@@ -3614,6 +3857,34 @@ mod tests {
             http_calls: Vec::new(),
             unresolved_edges: Vec::new(),
         }
+    }
+
+    #[test]
+    fn single_channel_idf_excludes_hidden_paths_and_symbols() {
+        let mut index = test_index();
+        index.files = vec![marker_file("alpha.rs"), marker_file("beta.rs")];
+        let tokens = task_tokens("alpha marker");
+        let paths = sparse_token_idf(&index, &tokens, ContextAblation::PathOnly);
+        let symbols = sparse_token_idf(&index, &tokens, ContextAblation::AstSymbolOnly);
+        assert_eq!(symbols["marker"], 1.0);
+        assert_eq!(paths["alpha"], 1.0 + 1.5_f64.ln());
+        assert_eq!(symbols["alpha"], 1.0 + 3.0_f64.ln());
+        assert_eq!(paths["marker"], symbols["alpha"]);
+    }
+
+    #[test]
+    fn document_frequency_counts_each_file_once_and_keeps_fields_separate() {
+        let mut index = test_index();
+        index.files = vec![marker_file("marker.rs"), marker_file("other.rs")];
+        let repeated = index.files[0].symbols[0].clone();
+        index.files[0].symbols.push(repeated);
+        index.files[1].symbols[0].name = "Other".into();
+        let terms = task_tokens("marker OTHER rsmarker markermarker");
+        let weights = sparse_token_idf(&index, &terms, ContextAblation::Full);
+        assert_eq!(weights["marker"], 1.0 + 1.5_f64.ln());
+        assert_eq!(weights["other"], weights["marker"]);
+        assert_eq!(weights["rsmarker"], 1.0 + 3.0_f64.ln());
+        assert_eq!(weights["markermarker"], weights["rsmarker"]);
     }
 
     #[test]
@@ -4041,6 +4312,24 @@ mod tests {
     }
 
     #[test]
+    fn empty_call_syntax_does_not_name_a_definition() {
+        let refs = ExplicitReferences::from_task("return `()` from handler");
+        assert!(refs.names.is_empty());
+        assert!(refs.qualified_names.is_empty());
+        let refs = ExplicitReferences::from_task("call `run()` and parse()");
+        assert_eq!(refs.names, HashSet::from(["run".into(), "parse".into()]));
+    }
+
+    #[test]
+    fn case_boundaries_distinguish_an_acronym_from_a_plural() {
+        assert_eq!(
+            normalize_token_boundaries("HTTPServer XMLParser OAuth APIs IPv6 getURLValue"),
+            "http server xml parser oauth apis ipv6 get url value"
+        );
+        assert_eq!(normalize_token_boundaries("αHTTPServer"), " http server");
+    }
+
+    #[test]
     fn plain_prose_and_path_suffixes_are_not_explicit_references_to_a_definition() {
         let refs = ExplicitReferences::from_task("Review the marker in other/src/lib.rs");
         assert!(!refs.names.contains("Review"));
@@ -4051,7 +4340,7 @@ mod tests {
 
     /// Every seed path imports `z/neighbor.rs`, so proximity fires whichever files
     /// the lexical channels happen to seed from.
-    fn graph_cache_pointing_at(neighbor: &str, seeds: &[&str]) -> CodeGraphQueryCache {
+    fn graph_cache_pointing_at(neighbor: &str, seeds: &[&str]) -> ContextGraph {
         let importers: serde_json::Map<String, Value> = seeds
             .iter()
             .map(|seed| {
@@ -4115,10 +4404,10 @@ mod tests {
         let cache = graph_cache_pointing_at("z/neighbor.rs", &seeds);
 
         let tokens = task_tokens("marker");
-        let idf = sparse_token_idf(&index, &tokens);
+        let idf = sparse_token_idf(&index, &tokens, ContextAblation::Full);
         let intents = classify_intents("marker", &tokens);
         let needles = extract_identifier_needles("marker");
-        let rank = |cache: Option<&CodeGraphQueryCache>| {
+        let rank = |cache: Option<&ContextGraph>| {
             rank_files(
                 &index,
                 &tokens,
@@ -4129,6 +4418,7 @@ mod tests {
                 &needles,
                 &ExplicitReferences::default(),
                 cache,
+                ContextAblation::Full,
             )
         };
         let plain = rank(None);
@@ -4194,7 +4484,7 @@ mod tests {
                 "line": 1
             })
         };
-        let cache: CodeGraphQueryCache = serde_json::from_value(json!({
+        let cache: ContextGraph = serde_json::from_value(json!({
             "version": 1,
             "revision": "test",
             "graph_iri": "urn:test:graph",
@@ -4213,7 +4503,7 @@ mod tests {
         .expect("graph cache fixture");
 
         let tokens = task_tokens("marker");
-        let idf = sparse_token_idf(&index, &tokens);
+        let idf = sparse_token_idf(&index, &tokens, ContextAblation::Full);
         let intents = classify_intents("marker", &tokens);
         let needles = extract_identifier_needles("marker");
         let ranked = rank_files(
@@ -4226,6 +4516,7 @@ mod tests {
             &needles,
             &ExplicitReferences::default(),
             Some(&cache),
+            ContextAblation::Full,
         );
 
         let decoy = ranked
@@ -4297,7 +4588,7 @@ mod tests {
         };
         let task = "fix helper unit test regression";
         let tokens = task_tokens(task);
-        let idf = sparse_token_idf(&index, &tokens);
+        let idf = sparse_token_idf(&index, &tokens, ContextAblation::Full);
         let intents = classify_intents(&task.to_ascii_lowercase(), &tokens);
         assert!(intents.wants_tests);
         let needles = extract_identifier_needles(task);
@@ -4311,6 +4602,7 @@ mod tests {
             &needles,
             &ExplicitReferences::default(),
             None,
+            ContextAblation::Full,
         );
         assert_eq!(ranked[0].path, "tests/helper.rs");
     }
@@ -4370,7 +4662,7 @@ mod tests {
         };
         let task = "refactor SelfContractDoctor packaging";
         let tokens = task_tokens(task);
-        let idf = sparse_token_idf(&index, &tokens);
+        let idf = sparse_token_idf(&index, &tokens, ContextAblation::Full);
         let intents = classify_intents(&task.to_ascii_lowercase(), &tokens);
         let needles = extract_identifier_needles(task);
         assert!(
@@ -4387,6 +4679,7 @@ mod tests {
             &needles,
             &ExplicitReferences::default(),
             None,
+            ContextAblation::Full,
         );
         assert_eq!(ranked[0].path, "src/target.rs");
     }
@@ -4506,8 +4799,47 @@ mod tests {
     }
 
     #[test]
+    fn path_intent_applies_at_the_root_and_at_package_depth() {
+        for (task, path) in [
+            ("test", "tests/parser.rs"),
+            ("test", "test/parser.js"),
+            ("docker", "deploy/config.yml"),
+            ("frontend", "components/Menu.ts"),
+            ("auth", "auth/handlers.py"),
+        ] {
+            let hints = classify_intents(task, &task_tokens(task));
+            let expected = intent_path_bonus(&format!("package/{path}"), hints);
+            assert!(expected.0 > 0);
+            assert_eq!(intent_path_bonus(path, hints), expected);
+        }
+    }
+
+    #[test]
+    fn test_filename_can_corroborate_a_definition_in_one_ranking_channel() {
+        let terms = task_tokens("marker");
+        for (path, expected) in [("tests/test_marker.py", 34), ("tests/test_other.py", 14)] {
+            let mut layers = (4, 30, 0);
+            let mut reasons = BTreeSet::new();
+            apply_query_coverage_and_role_priors(
+                &marker_file(path),
+                &terms,
+                &HashMap::new(),
+                classify_intents("marker", &terms),
+                &ExplicitReferences::default(),
+                &mut layers.0,
+                &mut layers.1,
+                &mut layers.2,
+                &mut reasons,
+            );
+            assert_eq!(layers, (expected, 0, 0));
+            assert_eq!(reasons.is_empty(), expected == 14);
+        }
+    }
+
+    #[test]
     fn test_file_and_symbol_role_classifiers() {
         assert!(is_test_like_file_path("tests/watch_smoke.rs"));
+        assert!(is_test_like_file_path("test/parse.js"));
         assert!(is_test_like_file_path("mcp/tools.test.js"));
         assert!(is_test_like_file_path("scripts/test_benchmark_models.py"));
         assert!(!is_test_like_file_path("src/context.rs"));

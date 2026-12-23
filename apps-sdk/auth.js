@@ -307,6 +307,8 @@ export function createAuthRuntime(
     try {
       response = await fetchImpl(discoveryTarget, {
         headers: { accept: "application/json" },
+        redirect: "error",
+        signal: AbortSignal.timeout(10000),
       });
     } catch (error) {
       throw normalizeAuthInfrastructureError(
@@ -327,7 +329,10 @@ export function createAuthRuntime(
         `OIDC discovery document at ${discoveryTarget.href} does not contain jwks_uri`,
       );
     }
-    return new URL(jwksUri);
+    if (payload.issuer !== jwtIssuer) throw new Error("OIDC metadata issuer mismatch");
+    const url = new URL(jwksUri);
+    assertHttpsOrLocal(url, "OIDC jwks_uri");
+    return url;
   }
 
   async function getJwksResolver() {
@@ -379,7 +384,7 @@ export function createAuthRuntime(
     requiredScopes = [],
   } = {}) {
     const parts = [
-      `Bearer resource_metadata="${resourceMetadataUrl}"`,
+      `resource_metadata="${resourceMetadataUrl}"`,
       `error="${error}"`,
       `error_description="${errorDescription}"`,
     ];
@@ -390,7 +395,7 @@ export function createAuthRuntime(
     if (scopeList.length > 0) {
       parts.push(`scope="${scopeList.join(" ")}"`);
     }
-    return parts.join(", ");
+    return "Bearer " + parts.join(", ");
   }
 
   function buildToolAuthError({
@@ -548,8 +553,8 @@ export function createAuthRuntime(
       return true;
     }
 
-    const [scheme, token] = authHeader.split(/\s+/, 2);
-    if (scheme?.toLowerCase() !== "bearer" || !token) {
+    const [scheme, token, excess] = authHeader.split(/\s+/, 3);
+    if (scheme?.toLowerCase() !== "bearer" || !token || excess !== undefined) {
       res.set(
         "WWW-Authenticate",
         buildWwwAuthenticate({

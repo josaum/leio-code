@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LEIO Code evidence</title>
+  <!-- leio-app-style -->
+</head>
+<body>
+  <main>
+    <div id="view-status" role="status">Waiting for a repository result…</div>
+    <div id="results"></div>
+  </main>
+  <!-- leio-app-bridge -->
+  <script>
+    createLeioView(LeioResults.render, LEIO_VIEW_INFO);
+  </script>
+</body>
+</html>

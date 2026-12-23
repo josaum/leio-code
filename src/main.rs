@@ -10,6 +10,8 @@
 //! No business logic lives here — every subcommand is a one-call delegation to
 //! the library. Keep it that way so the MCP and Apps-SDK surfaces stay in sync.
 
+mod encoder_cli;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -23,7 +25,7 @@ use leio_code::baseline_allowlist;
 use leio_code::capabilities::{workspace_capabilities, workspace_capabilities_from_facets};
 use leio_code::code_graph::{default_code_graph_output_dir, export_code_graph};
 use leio_code::config::repo_profile;
-use leio_code::context::build_context_bundle_with_options;
+use leio_code::context::{ContextCodec, ContextSettings, context_for};
 use leio_code::diagnostics::{self, DiagFormat, RunMeta};
 use leio_code::doctors::{run_all_doctors, run_baseline_doctors, run_ci_doctors, run_doctor};
 use leio_code::export::{
@@ -113,6 +115,8 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     Index,
+    /// Stream local text and documents as Arrow IPC, without building an index.
+    Ingest(leio_code::ingest::Options),
     /// Prepare a local conversation review; use --json for the full evidence packet.
     /// Does not index the directory, call models, or write conversation text to events.
     #[command(
@@ -178,6 +182,11 @@ enum Command {
         #[arg(long)]
         catalog: bool,
     },
+    /// Train or inspect an offline, repository-specific LeJEPA code encoder
+    Encoder {
+        #[command(subcommand)]
+        action: encoder_cli::Action,
+    },
     /// Build an agent-ready context bundle for a task or uncommitted working-tree diff
     Context {
         /// Natural language task, symbol, path, env var, Redis key, or feature area (optional when `--diff` is set)
@@ -185,6 +194,15 @@ enum Command {
         /// Maximum number of ranked files/entities to include
         #[arg(long, default_value_t = leio_code::context::DEFAULT_FILE_LIMIT)]
         limit: usize,
+        /// Local Rust retrieval model (overrides LEIO_CONTEXT_CODEC, default lejepa)
+        #[arg(long, value_enum)]
+        codec: Option<ContextCodec>,
+        /// Include a plan of whole-line source ranges fitting 1 to 131072 bytes
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=131072))]
+        read_budget: Option<u32>,
+        /// Target up to 4 test files within the plan (default limit / 3, 0 keeps ranking)
+        #[arg(long, requires = "read_budget", value_parser = clap::value_parser!(u8).range(0..=4))]
+        test_slots: Option<u8>,
         /// Emit the exhaustive bundle: uncapped per-file entity lists and the
         /// full workspace capabilities block in meta. The default bundle is a
         /// diet (top-3 per-file entities plus counts).
@@ -695,6 +713,11 @@ enum GraphKind {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    // Keep raw text out of event logs and binary stdout free of diagnostics.
+    // Ingestion is scoped to the exact input, even inside another checkout.
+    if let Command::Ingest(options) = &cli.command {
+        return leio_code::ingest::run(&cli.repo, options);
+    }
     if let Some(session) = cli.session.as_deref() {
         leio_code::sidecar::pin_session(session);
     }
@@ -704,12 +727,12 @@ fn main() -> Result<()> {
         canonical_repo(&cli.repo)?
     };
     leio_code::jsonld::bind_repo(&repo);
-    let index_path = cli
-        .index_path
-        .clone()
-        .unwrap_or_else(|| default_index_path(&repo));
-
+    if let Some(path) = &cli.index_path {
+        leio_code::indexer::pin_index_path(&repo, path)?;
+    }
+    let index_path = default_index_path(&repo);
     match cli.command {
+        Command::Ingest(_) => unreachable!("dispatched before repository setup"),
         Command::Conversation {
             source,
             date_order,
@@ -734,11 +757,12 @@ fn main() -> Result<()> {
             }
         }
         Command::Index => {
+            let started = std::time::Instant::now();
             let index = build_or_update_index(&repo, &index_path, false)?;
             let workspace_facets = index.workspace_facets();
             let capabilities = workspace_capabilities(&index, &repo);
             let workspace_profile = capabilities.workspace_profile.clone();
-            let envelope = QueryEnvelope {
+            let mut envelope = QueryEnvelope {
                 schema_version: leio_code::model::SCHEMA_VERSION.to_string(),
                 query_id: format!(
                     "index-{}",
@@ -771,6 +795,18 @@ fn main() -> Result<()> {
                 })),
                 timing_ms: 0,
             };
+            if ContextCodec::from_env().uses_encoder() {
+                let receipt = match leio_code::code_encoder::Encoder::ensure(&index, &repo) {
+                    Ok((encoder, _)) => {
+                        json!({"status":encoder.cache_status(),
+                        "model_id":encoder.model_id(),"files":encoder.metadata().files,
+                        "student":encoder.metadata().student,"width":encoder.metadata().width})
+                    }
+                    Err(err) => json!({"status":"unavailable","reason":err.to_string()}),
+                };
+                envelope.entities[0]["encoder"] = receipt;
+            }
+            envelope.timing_ms = started.elapsed().as_millis();
             print_and_maybe_fail(&envelope, cli.json, false)?;
         }
         Command::Init { force } => {
@@ -1149,9 +1185,22 @@ fn main() -> Result<()> {
             };
             print_and_maybe_fail(&envelope, cli.json, false)?;
         }
+        Command::Encoder { action } => {
+            let index = load_or_build_index(&repo, &index_path)?;
+            let value = encoder_cli::run(action, &index, &repo)?;
+            let rendered = if cli.json {
+                serde_json::to_string(&value)?
+            } else {
+                serde_json::to_string_pretty(&value)?
+            };
+            println!("{rendered}");
+        }
         Command::Context {
             task,
             limit,
+            codec,
+            read_budget,
+            test_slots,
             full,
             diff,
         } => {
@@ -1164,14 +1213,37 @@ fn main() -> Result<()> {
                     index_path.display()
                 )
             })?;
-            let envelope = build_context_bundle_with_options(
+            let mut envelope = context_for(
                 &index,
                 &repo,
                 task.as_deref().unwrap_or(""),
-                limit,
-                full,
-                diff,
+                ContextSettings {
+                    limit,
+                    full,
+                    diff,
+                    read_budget,
+                    test_slots,
+                    codec: codec.unwrap_or_else(ContextCodec::from_env),
+                },
             );
+            if cli.json {
+                let mut languages = std::collections::BTreeMap::new();
+                for file in &index.files {
+                    *languages.entry(file.language.as_str()).or_insert(0usize) += 1;
+                }
+                let meta = envelope.meta.get_or_insert_with(|| json!({}));
+                meta["context_runtime"] = json!({
+                    "binary_version": concat!("leio-code ", env!("LEIO_BUILD_VERSION")),
+                    "index": {
+                        "path": index_path,
+                        "repository": index.root,
+                        "schema_version": index.version,
+                        "indexed_at": index.indexed_at,
+                        "indexed_files": index.files.len(),
+                        "indexed_languages": languages,
+                    },
+                });
+            }
             print_and_maybe_fail(&envelope, cli.json, false)?;
         }
         Command::Find {

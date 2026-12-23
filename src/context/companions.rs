@@ -301,12 +301,7 @@ fn named_directory_members(
 }
 
 fn source_prefix(root: &Path, file: &Path) -> Option<String> {
-    let source = fs::File::open(live_file(root, file)?).ok()?;
-    let mut bytes = Vec::new();
-    source.take(96 * 1024).read_to_end(&mut bytes).ok()?;
-    if bytes.contains(&0) {
-        return None;
-    }
+    let bytes = source::prefix(root, file, 96 * 1024)?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -723,7 +718,7 @@ pub(super) fn add_linked_companion(
     root: &Path,
     seeds: &[String],
     terms: &[String],
-    cache: Option<&CodeGraphQueryCache>,
+    cache: Option<&ContextGraph>,
     limit: usize,
 ) -> Option<String> {
     let protected = files
@@ -734,11 +729,6 @@ pub(super) fn add_linked_companion(
         return None;
     }
     let root = root.canonicalize().ok()?;
-    let graph_dir = crate::code_graph::default_code_graph_output_dir(&root);
-    let cache = cache.filter(|_| {
-        crate::code_graph::default_code_graph_manifest_path(&graph_dir).is_file()
-            && crate::code_graph::code_graph_refresh_reason(index, &graph_dir).is_none()
-    });
     let verify = terms
         .iter()
         .any(|t| matches!(t.as_str(), "test" | "tests" | "testing" | "ci" | "coverage"));

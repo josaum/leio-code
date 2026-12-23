@@ -272,6 +272,32 @@ fn check_packaging_payload(
     warnings: &mut Vec<String>,
     evidence: &mut Vec<EvidenceItem>,
 ) {
+    const MANIFEST: &str = "scripts/plugin-paths.txt";
+    // Both consumers use splitlines() with no trimming. A commented path
+    // or a longer entry with the same prefix is not a payload member.
+    if let Some(paths) = read_text(&root.join(MANIFEST), warnings) {
+        for &rel in REQUIRED_PACKAGE_PATHS {
+            let Some(line) = paths.lines().position(|entry| entry == rel) else {
+                warnings.push(format!(
+                    "{MANIFEST} is missing required payload path `{rel}`"
+                ));
+                continue;
+            };
+            if !root.join(rel).exists() {
+                warnings.push(format!(
+                    "required payload path `{rel}` is absent from the checkout"
+                ));
+                continue;
+            }
+            evidence.push(EvidenceItem {
+                kind: "package_payload".to_string(),
+                path: MANIFEST.to_string(),
+                line: Some(line + 1),
+                detail: format!("portable package includes {rel}"),
+            });
+        }
+    }
+
     for script in [
         "scripts/package_codex_plugin.py",
         "scripts/install_codex_plugin.py",
@@ -281,20 +307,29 @@ fn check_packaging_payload(
             continue;
         };
 
-        for rel in REQUIRED_PACKAGE_PATHS {
-            let needle = format!("\"{rel}\"");
-            if let Some(line) = find_line(&src, &needle) {
-                evidence.push(EvidenceItem {
-                    kind: "package_payload".to_string(),
-                    path: script.to_string(),
-                    line: Some(line),
-                    detail: format!("portable package includes {rel}"),
-                });
-            } else {
-                warnings.push(format!(
-                    "{script} does not include required payload path `{rel}`"
-                ));
-            }
+        let loader = src.lines().position(|line| {
+            line.split_once('=').is_some_and(|(name, value)| {
+                name.trim() == "INCLUDED_PATHS"
+                    && (value.contains("with_name(\"plugin-paths.txt\")")
+                        || value.contains("with_name('plugin-paths.txt')"))
+                    && value.contains(".read_text(")
+                    && value.trim_end().ends_with(".splitlines()")
+            })
+        });
+        let consumer = src
+            .lines()
+            .any(|line| line.trim() == "for rel in INCLUDED_PATHS:");
+        if let Some(line) = loader.filter(|_| consumer) {
+            evidence.push(EvidenceItem {
+                kind: "package_payload".to_string(),
+                path: script.to_string(),
+                line: Some(line + 1),
+                detail: format!("reads and iterates the paths in {MANIFEST}"),
+            });
+        } else {
+            warnings.push(format!(
+                "{script} must consume the shared payload in {MANIFEST}"
+            ));
         }
     }
 }
@@ -1022,6 +1057,51 @@ fn check_binary_freshness(warnings: &mut Vec<String>, evidence: &mut Vec<Evidenc
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn package_check_follows_the_shared_list_and_both_consumers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for rel in REQUIRED_PACKAGE_PATHS {
+            std::fs::create_dir_all(root.join(rel)).unwrap();
+        }
+        let manifest = root.join("scripts/plugin-paths.txt");
+        let source = "INCLUDED_PATHS = Path(__file__).with_name('plugin-paths.txt').read_text().splitlines()\nfor rel in INCLUDED_PATHS:\n    pass\n";
+        let installer = root.join("scripts/install_codex_plugin.py");
+        std::fs::write(&installer, source).unwrap();
+        std::fs::write(root.join("scripts/package_codex_plugin.py"), source).unwrap();
+        let check = || {
+            let mut warnings = Vec::new();
+            let mut evidence = Vec::new();
+            check_packaging_payload(root, &mut warnings, &mut evidence);
+            (warnings, evidence)
+        };
+        assert_eq!(check().0.len(), 1);
+        let valid = REQUIRED_PACKAGE_PATHS.join("\n");
+        std::fs::write(&manifest, &valid).unwrap();
+        let (warnings, evidence) = check();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(evidence.len(), REQUIRED_PACKAGE_PATHS.len() + 2);
+        assert_eq!(evidence[0].path, "scripts/plugin-paths.txt");
+        assert_eq!(evidence[0].line, Some(1));
+
+        std::fs::write(
+            &manifest,
+            valid.replace("benchmarks", "benchmarks-extra\n# benchmarks"),
+        )
+        .unwrap();
+        std::fs::write(installer, source.lines().next().unwrap()).unwrap();
+        std::fs::remove_dir(root.join("skills")).unwrap();
+        let (warnings, _) = check();
+        assert_eq!(warnings.len(), 3);
+        assert!(warnings.iter().any(|item| item.contains("`benchmarks`")));
+        assert!(warnings.iter().any(|item| item.contains("`skills`")));
+        assert!(
+            warnings
+                .iter()
+                .any(|item| item.contains("install_codex_plugin.py"))
+        );
+    }
+
     mod freshness {
         use super::*;
 
