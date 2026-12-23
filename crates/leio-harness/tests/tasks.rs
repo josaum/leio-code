@@ -248,7 +248,9 @@ fn lost_supervision_is_never_reported_running_and_cannot_signal_reused_pid() {
         assert!(Instant::now() < until, "supervisor survived SIGKILL");
         std::thread::sleep(Duration::from_millis(10));
     }
-    drop(lock);
+    // Explicit: another test forking now shares the descriptor and would hold
+    // the lock past our close, until it execs.
+    fs2::FileExt::unlock(&lock).unwrap();
     let r = cli(repo.path(), &["status", "--run-id", id]);
     assert_eq!(r["state"], "failed");
     assert_eq!(r["phase"], "interrupted");

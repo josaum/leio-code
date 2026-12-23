@@ -36,8 +36,9 @@ impl RegistryLock {
 
 /// Open the lock file, creating it if needed.
 ///
-/// Whoever may write the Git directory must be able to open it, whatever the
-/// umask of the user who created it. In a group-writable directory the name can
+/// Exactly those who may write the Git directory can open it, whatever the umask
+/// of the user who created it. Read access alone would let someone who cannot
+/// change the repository hold the lock and block everyone who can. In a group-writable directory the name can
 /// also be planted as a symlink, so it is never followed, and permissions are
 /// set only on a file this call has just created.
 fn open_lock(common: &Path) -> Result<File> {
@@ -63,17 +64,20 @@ fn open_lock(common: &Path) -> Result<File> {
             Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
         }
         // `create_new` never opens or follows anything that already exists.
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
+        let mut new = OpenOptions::new();
+        new.read(true).write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            new.mode(0o600);
+        }
+        match new.open(&path) {
             Ok(file) => {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let mode = std::fs::metadata(common)?.permissions().mode() & 0o666;
+                    let writers = std::fs::metadata(common)?.permissions().mode() & 0o222;
+                    let mode = writers | (writers << 1);
                     file.set_permissions(std::fs::Permissions::from_mode(mode))?;
                 }
                 return Ok(file);
@@ -397,15 +401,19 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn registry_lock_is_as_shared_as_the_git_directory() {
+    fn registry_lock_opens_only_for_writers_of_the_git_directory() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let repo = committed_repo(root.path());
         let common = repo.join(".git");
-        std::fs::set_permissions(&common, std::fs::Permissions::from_mode(0o770)).unwrap();
-        drop(RegistryLock::acquire(&repo).unwrap());
-        let lock = std::fs::metadata(common.join("leio-harness-worktrees.lock")).unwrap();
-        assert_eq!(lock.permissions().mode() & 0o777, 0o660);
+        let path = common.join("leio-harness-worktrees.lock");
+        for (directory, expected) in [(0o755, 0o600), (0o775, 0o660), (0o770, 0o660)] {
+            std::fs::set_permissions(&common, std::fs::Permissions::from_mode(directory)).unwrap();
+            drop(RegistryLock::acquire(&repo).unwrap());
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, expected, "directory mode {directory:o}");
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 
     #[test]

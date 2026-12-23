@@ -9,6 +9,7 @@ All notable changes to LEIO Code. Format follows [Keep a Changelog](https://keep
 - `leio-harness day` with parallel lanes no longer fails a lane when another lane retires its worktree at the same moment. Git deletes `.git/worktrees` with the last worktree, and a concurrent `git worktree add` then stopped with `could not create directory`. The harness now runs these changes one at a time per repository. If a conflicted integration worktree cannot be removed, the report says `cleanup: "failed"` instead of `retired`.
 - `leio-harness task status` (and `list`, `result`) no longer reports a task as `failed`/`interrupted` when its supervisor finishes while the status is being read.
 - A `task status` call made while a task is being dispatched can no longer make its supervisor exit with `task already supervised`.
+- `leio_code_task` `prepare` retries when a harness lane removes the repository's last worktree at the same moment, instead of failing.
 
 ## [2.8.0] — 2026-12-23
 

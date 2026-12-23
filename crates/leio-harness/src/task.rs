@@ -126,7 +126,12 @@ fn lock(path: &Path) -> Result<File> {
 fn locked(path: &Path) -> Result<bool> {
     let file = lock(path)?;
     match FileExt::try_lock_shared(&file) {
-        Ok(()) => Ok(false),
+        Ok(()) => {
+            // Explicit: a child forked at this moment shares the descriptor and
+            // would keep the lock past our close, until it execs.
+            FileExt::unlock(&file)?;
+            Ok(false)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(true),
         Err(e) => Err(e.into()),
     }

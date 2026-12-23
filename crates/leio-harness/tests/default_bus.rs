@@ -61,7 +61,9 @@ impl Fixture {
         let bus = self.root().join("bus");
         let free = |name: &str| {
             let file = fs::File::open(bus.join(name)).unwrap();
-            fs2::FileExt::try_lock_exclusive(&file).is_ok()
+            // Unlock explicitly: another test forking now shares the descriptor
+            // and would hold the lock past our close, until it execs.
+            fs2::FileExt::try_lock_exclusive(&file).is_ok() && fs2::FileExt::unlock(&file).is_ok()
         };
         let deadline = Instant::now() + Duration::from_secs(15);
         while !(free("bus.socket.lock")
