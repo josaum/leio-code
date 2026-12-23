@@ -13,6 +13,7 @@ from typing import Any
 def parse_args() -> argparse.Namespace:
     plugin_root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description="Run LEIO context golden benchmark tasks")
+    parser.add_argument("--binary", type=Path, help="Use this built LEIO binary instead of cargo run")
     parser.add_argument(
         "--tasks",
         type=Path,
@@ -58,14 +59,14 @@ def repo_for_task(task: dict[str, Any], workspace_root: Path, plugin_root: Path)
     return Path(str(repo)).expanduser().resolve()
 
 
-def run_context(task: dict[str, Any], workspace_root: Path, plugin_root: Path) -> dict[str, Any]:
+def run_context(
+    task: dict[str, Any], workspace_root: Path, plugin_root: Path, binary: Path | None = None,
+) -> dict[str, Any]:
     repo = repo_for_task(task, workspace_root, plugin_root)
+    launcher = [str(binary.expanduser().resolve())] if binary else ["cargo", "run", "--quiet", "--"]
     completed = subprocess.run(
         [
-            "cargo",
-            "run",
-            "--quiet",
-            "--",
+            *launcher,
             "--json",
             "--repo",
             str(repo),
@@ -220,6 +221,7 @@ def main() -> None:
             task,
             args.workspace_root.expanduser().resolve(),
             args.plugin_root.expanduser().resolve(),
+            args.binary,
         )
         results.append(validate_task(task, envelope))
 

@@ -8,7 +8,10 @@ without a separate source-file read. Hosted Apps SDK remains stateless graph onl
    definition is available, `next_calls` includes a directly executable nav open.
 2. Execute that action, or a candidate's `open` action. Exact symbol URNs come
    from graph evidence; `definition:path#line` anchors come from indexed source
-   locations. Never invent a URN. Keep one explicit `session` per agent and root.
+   locations. A line with several declarations can yield a named anchor such as
+   `definition:ui.js#3:localAtom`. When the name also repeats on that line,
+   inspect the file inventory to select a graph identity. Keep one explicit
+   `session` per agent and root.
 3. Inspect `envelope.entities[role=current].source`: signature, bounded text,
    current definition line, file SHA-256, local freshness and index metadata match.
    The default is 40 lines, with a 6,000-byte text bound. `source_offset` and

@@ -103,14 +103,6 @@ impl std::fmt::Display for InductError {
     }
 }
 
-/// True when a concept lattice induction engine is available.
-///
-/// Because leio-code ships a high-performance in-process Rust induction engine,
-/// lattice induction is always available without requiring an external Python wheel.
-pub(crate) fn wheel_available() -> bool {
-    true
-}
-
 /// True when an external Python wheel can be resolved.
 #[allow(dead_code)]
 pub(crate) fn python_wheel_resolved() -> bool {
@@ -687,26 +679,35 @@ pub fn wheel_induct(pairs: &[(String, String)]) -> Result<InducedLattice, Induct
 /// Uses the high-performance native Rust engine by default, or defers to the
 /// external PyO3 wheel if `LEIO_FCA_FORCE_WHEEL` or `LEIO_FCA_PREFER_WHEEL` is set.
 pub fn induct(pairs: &[(String, String)]) -> Result<InducedLattice, InductError> {
+    induct_with_engine(pairs).map(|(lattice, _)| lattice)
+}
+
+pub(crate) fn induct_with_engine(
+    pairs: &[(String, String)],
+) -> Result<(InducedLattice, &'static str), InductError> {
     if pairs.is_empty() {
-        return Ok(InducedLattice {
-            input_count: 0,
-            object_count: 0,
-            attribute_count: 0,
-            concept_count: 0,
-            edge_count: 0,
-            depth: 0,
-            concepts: Vec::new(),
-            links: Vec::new(),
-        });
+        return Ok((
+            InducedLattice {
+                input_count: 0,
+                object_count: 0,
+                attribute_count: 0,
+                concept_count: 0,
+                edge_count: 0,
+                depth: 0,
+                concepts: Vec::new(),
+                links: Vec::new(),
+            },
+            "none",
+        ));
     }
 
     if std::env::var("LEIO_FCA_FORCE_WHEEL").is_ok()
         || (std::env::var("LEIO_FCA_PREFER_WHEEL").is_ok() && find_links_spec().is_some())
     {
-        return wheel_induct(pairs);
+        return wheel_induct(pairs).map(|lattice| (lattice, "fca_fast"));
     }
 
-    Ok(native_induct(pairs))
+    Ok((native_induct(pairs), "native_rust"))
 }
 
 /// Tunables for membership derivation. Defaults mirror the original

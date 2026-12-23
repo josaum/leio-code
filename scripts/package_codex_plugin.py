@@ -20,43 +20,7 @@ import zipfile
 from pathlib import Path
 
 
-INCLUDED_PATHS = (
-    ".leio-code/config.toml",
-    ".codex-plugin",
-    ".claude-plugin",
-    ".chatgpt-plugin",
-    ".mcp.json",
-    "manifest.json",
-    "gemini-extension.json",
-    "Cargo.toml",
-    "Cargo.lock",
-    "rust-toolchain.toml",
-    "build.rs",
-    "README.md",
-    "CHANGELOG.md",
-    "LICENSE",
-    "LICENSE-MIT",
-    "LICENSE-APACHE",
-    "THIRD_PARTY.md",
-    "GEMINI.md",
-    "docs",
-    "benchmarks",
-    "skills",
-    "hooks",
-    "mcp",
-    "packaging",
-    "apps-sdk",
-    "src",
-    "schema",
-    "scripts",
-    "assets",
-    "prompts",
-    "agents",
-    "artifacts",
-    "crates/leio-harness",
-    "crates/leio-knowledge-core",
-    "crates/tree-sitter-sounio",
-)
+INCLUDED_PATHS = Path(__file__).with_name("plugin-paths.txt").read_text(encoding="utf-8").splitlines()
 
 
 def parse_args() -> argparse.Namespace:

@@ -12,6 +12,11 @@ import re
 import subprocess
 import time
 
+if __package__:
+    from .evaluate_retrieval import metrics
+else:
+    from evaluate_retrieval import metrics
+
 
 STOP_WORDS = {
     "a", "an", "and", "for", "in", "of", "on", "or", "the", "to", "with", "fix",
@@ -28,16 +33,7 @@ def approx_tokens(byte_count: int) -> int:
 
 
 def compute_rank_metrics(paths: list[str], relevant: list[str]) -> dict:
-    rel_set = set(relevant)
-    ranks = [i + 1 for i, p in enumerate(paths) if p in rel_set]
-    rank = min(ranks) if ranks else None
-    return {
-        "first_relevant_rank": rank,
-        "reciprocal_rank": (1.0 / rank) if rank else 0.0,
-        "hit_at_1": rank == 1,
-        "hit_at_3": rank is not None and rank <= 3,
-        "hit_at_5": rank is not None and rank <= 5,
-    }
+    return metrics(paths, relevant, cutoffs=(1, 3, 5))
 
 
 def run_rg_baseline(repo: Path, task: str, limit: int = 5) -> tuple[list[str], int, float]:
@@ -262,14 +258,24 @@ def evaluate_coupled_co_edits(binary: Path, repo: Path) -> dict:
     ]
     results = {}
     for mode in ["no_playbook", "full"]:
-        hits = 0
+        rows = []
         for item in coupled_tasks:
             paths, _, _ = run_leio_ablation(binary, repo, item["task"], mode, limit=6)
-            if any(p in paths for p in item["expected_partners"]):
-                hits += 1
+            first_rank = next(
+                (rank for rank, path in enumerate(paths, 1) if path in item["expected_partners"]),
+                None,
+            )
+            matched = sorted(set(paths[:6]).intersection(item["expected_partners"]))
+            rows.append({**item, "paths": paths, "first_partner_rank": first_rank, "matched_partners": matched})
+        found = sum(len(row["matched_partners"]) for row in rows)
+        expected = sum(len(set(row["expected_partners"])) for row in rows)
         results[mode] = {
-            "coupled_task_count": len(coupled_tasks),
-            "partner_hit_at_6": round(hits / len(coupled_tasks), 4),
+            "coupled_task_count": len(rows),
+            "matched_partner_count": found,
+            "expected_partner_count": expected,
+            "partner_recall_at_6": round(found / expected, 4),
+            "partner_hit_at_6": round(sum(row["first_partner_rank"] is not None for row in rows) / len(rows), 4),
+            "results": rows,
         }
     return results
 
@@ -381,7 +387,7 @@ def main() -> None:
         )
     print("=== Coupled Co-Edit Partner Recall@6 ===")
     for k, v in co_edit_eval.items():
-        print(f"{k:16s} | Partner_Hit@6={v['partner_hit_at_6']:.4f}")
+        print(f"{k:16s} | Partner_Hit@6={v['partner_hit_at_6']:.4f} | Partner_Recall@6={v['partner_recall_at_6']:.4f}")
 
 
 if __name__ == "__main__":

@@ -3,14 +3,21 @@
 import fs from "node:fs";
 import { taskInputSchema, createTaskHandler } from "./harness-tasks.js";
 import { compactEditingResult } from "./compact.js";
-import { indexDiagnostics, retrievalAssessment } from "./orientation.js";
+import { describeIndexCoverage, indexDiagnostics, retrievalAssessment } from "./orientation.js";
+import {
+  auditArguments, contextArguments, doctorArguments, fullDiagnostics, graphArguments,
+  lookupArguments, queryFields,
+} from "./query-input.js";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { runProcess, extractTrailingJson } from "./cli-process.js";
+import { installViews } from "./app-ui.js";
+import { indexResources } from "./index-resources.js";
 import { spawn } from "node:child_process";
 
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { McpServer } from "@modelcontextprotocol/server";
+import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
 
 import {
@@ -31,9 +38,11 @@ import { contextNextCalls, graphNextCalls, navNextCalls, formatBaseline, summari
 import {
   IMPLEMENTATION_STDIO,
   STDIO_TOOL_CATALOG,
+  STDIO_FALLBACK_VERSIONS,
   assertToolName,
   executionErrorResult,
   finalizeCallToolResult,
+  DualEraStdioTransport,
   installLazyToolAccess,
   installModernProtocol,
   stdioServerOptions,
@@ -306,57 +315,6 @@ const timeoutMsField = z
   .positive()
   .describe("Execution timeout in milliseconds.")
   .optional();
-const needleField = z
-  .string()
-  .min(1)
-  .describe(
-    "Search needle. Required for all find kinds except binary and route (where omitting needle returns the full registry).",
-  )
-  .optional();
-const findMethodField = z
-  .string()
-  .min(1)
-  .describe("Optional HTTP method filter (e.g. POST) when kind=route.")
-  .optional();
-const queryOutputFormatField = z
-  .enum(["json", "jsonld"])
-  .describe(
-    "Output format: json (default envelope) or jsonld (@context/@id/@type for filtering and SPARQL ingest).",
-  )
-  .optional();
-const whereFilterField = z
-  .string()
-  .min(1)
-  .describe(
-    "Optional jq-subset filter applied to JSON-LD output (implies format=jsonld unless format is set explicitly).",
-  )
-  .optional();
-const doctorFormatField = z
-  .enum(["json", "sarif"])
-  .describe(
-    "Diagnostic output format: json (default QueryEnvelope) or sarif (SARIF 2.1.0 machine report).",
-  )
-  .optional();
-const optionalNeedleField = z
-  .string()
-  .min(1)
-  .describe(
-    "Search needle. Required for every graph kind except `dead-code`, which scans the whole index.",
-  )
-  .optional();
-const contextTaskField = z
-  .string()
-  .min(1)
-  .describe(
-    "Natural-language task, symbol, path, env var, Redis key, or feature area to prepare an agent-ready context bundle with zones, instructions, anchors, tests, and doctors. Optional when diff=true.",
-  )
-  .optional();
-const contextDiffField = z
-  .boolean()
-  .describe(
-    "Seed context from uncommitted/staged git changes (--diff), boosting modified files, 1-hop importers, and missing co-edit partners.",
-  )
-  .optional();
 const outputDirField = z
   .string()
   .describe("Directory where exported artifacts should be written.")
@@ -566,96 +524,6 @@ function statusDetachedLeio(repoRoot, pidName) {
   });
 }
 
-function runProcess(command, args, cwd, timeoutMs, envOverrides = {}) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, {
-      cwd,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, ...envOverrides },
-    });
-
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    let timer = null;
-
-    if (timeoutMs > 0) {
-      timer = setTimeout(() => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        child.kill("SIGTERM");
-        reject(new Error(`leio-code timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-    }
-
-    child.stdout.on("data", (chunk) => {
-      stdout += chunk.toString();
-    });
-
-    child.stderr.on("data", (chunk) => {
-      stderr += chunk.toString();
-    });
-
-    child.on("error", (error) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      if (timer) {
-        clearTimeout(timer);
-      }
-      reject(error);
-    });
-
-    child.on("close", (code, signal) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      if (timer) {
-        clearTimeout(timer);
-      }
-      resolve({
-        code: code ?? 1,
-        signal: signal ?? null,
-        stdout,
-        stderr,
-      });
-    });
-  });
-}
-
-function extractTrailingJson(stdout) {
-  const trimmed = stdout.trim();
-  if (!trimmed) {
-    return null;
-  }
-
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    // LEIO Code may print indexing progress before the final JSON envelope.
-  }
-
-  const lines = trimmed.split(/\r?\n/);
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    if (!lines[i].trim().startsWith("{")) {
-      continue;
-    }
-
-    const candidate = lines.slice(i).join("\n");
-    try {
-      return JSON.parse(candidate);
-    } catch {
-      // Continue searching upward.
-    }
-  }
-
-  return null;
-}
-
 function nextToolsFor(commandFamily) {
   return NEXT_TOOLS[commandFamily] ?? [];
 }
@@ -676,6 +544,7 @@ function nextToolsForCapabilities(capabilityHints) {
 async function invokeLeio(subcommandArgs, options = {}) {
   const repoRoot = resolveRepoRoot(options.repoRoot);
   const timeoutMs = options.timeoutMs ?? defaultTimeoutMs;
+  const indexPath = options.indexPath ? path.resolve(options.indexPath) : undefined;
   const cliArgs = ["--json", "--repo", repoRoot];
 
   const session = options.session ?? process.env.LEIO_SESSION;
@@ -683,8 +552,8 @@ async function invokeLeio(subcommandArgs, options = {}) {
     cliArgs.push("--session", session);
   }
 
-  if (options.indexPath) {
-    cliArgs.push("--index-path", path.resolve(options.indexPath));
+  if (indexPath) {
+    cliArgs.push("--index-path", indexPath);
   }
 
   cliArgs.push(...subcommandArgs);
@@ -738,7 +607,7 @@ async function invokeLeio(subcommandArgs, options = {}) {
   const nextCallsBuilder = { context: contextNextCalls, graph: graphNextCalls, nav: navNextCalls }[commandFamily];
   const nextCalls = execution.code === 0 && nextCallsBuilder ? nextCallsBuilder(envelope, {
     repoRoot,
-    indexPath: options.indexPath ? path.resolve(options.indexPath) : undefined,
+    indexPath,
     session,
     kind: subcommandArgs[1],
     graphKinds: kindCatalog?.graph_kinds,
@@ -746,17 +615,21 @@ async function invokeLeio(subcommandArgs, options = {}) {
 
   let orientation;
   if (commandFamily === "context") {
-    let binaryVersion = null;
-    try {
-      const versionArgs = invocation.command === "cargo"
-        ? [...invocation.args.slice(0, invocation.args.indexOf("--") + 1), "--version"] : ["--version"];
-      const version = await runProcess(invocation.command, versionArgs, invocation.cwd, 5000, {});
-      if (version.code === 0) binaryVersion = version.stdout.trim();
-    } catch { /* Report unknown identity instead of guessing from package metadata. */ }
+    const runtime = envelope?.meta?.context_runtime;
+    let binaryVersion = runtime?.binary_version ?? null;
+    // Older installed binaries do not include metadata in their context response.
+    if (binaryVersion === null) {
+      try {
+        const versionArgs = invocation.command === "cargo"
+          ? [...invocation.args.slice(0, invocation.args.indexOf("--") + 1), "--version"] : ["--version"];
+        const version = await runProcess(invocation.command, versionArgs, invocation.cwd, 5000, {});
+        if (version.code === 0) binaryVersion = version.stdout.trim();
+      } catch { /* Report unknown identity instead of guessing from package metadata. */ }
+    }
     orientation = {
       provider: { transport: "stdio", entrypoint: __filename, pid: process.pid,
         binary: invocation.command, binary_version: binaryVersion },
-      index: indexDiagnostics(repoRoot, options.indexPath ? path.resolve(options.indexPath) : undefined),
+      index: runtime?.index ? describeIndexCoverage(runtime.index) : indexDiagnostics(repoRoot, indexPath),
       retrieval: retrievalAssessment(envelope),
       available_graph_kinds: kindCatalog?.graph_kinds ?? [],
       baseline: "not_run; use leio_code_status when a health check is needed",
@@ -847,7 +720,6 @@ function summarizeWorkspaceFacets(index) {
   };
 }
 
-const server = new McpServer(IMPLEMENTATION_STDIO, stdioServerOptions());
 
 const STDIO_OUTPUT_SCHEMAS = {
   leio_code_guide: LeioGuideToolOutputSchema,
@@ -859,21 +731,22 @@ const STDIO_OUTPUT_SCHEMAS = {
   leio_code_task: LeioTaskToolOutputSchema,
 };
 
-function registerLeioTool(name, description, inputSchema, handler) {
+function registerLeioTool(server, kindToolHandles, name, description, inputSchema, handler) {
   const toolName = assertToolName(name);
   const catalog = STDIO_TOOL_CATALOG[toolName];
   if (!catalog) {
     throw new Error(`stdio tool "${toolName}" is missing from STDIO_TOOL_CATALOG`);
   }
-  const editing = ["leio_code_context","leio_code_graph","leio_code_nav"].includes(toolName);
-  const effectiveSchema = editing ? {...inputSchema, full:z.boolean().optional().describe("Return complete diagnostics; default is a compact editing packet."), ...(toolName === "leio_code_nav" ? {source_offset:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),source_lines:z.number().int().min(1).max(120).optional(),follow:z.boolean().optional().describe("For callers/callees/neighbors, move only if exactly one target exists. Ambiguity returns candidates.")} : {})} : inputSchema;
-  const effectiveHandler = editing ? async raw => compactEditingResult(await handler(raw), {full:raw.full === true, scope:raw}) : handler;
+  const editing = ["leio_code_context", "leio_code_graph", "leio_code_nav"].includes(toolName);
+  const effectiveHandler = editing
+    ? async input => compactEditingResult(await handler(input), { full: input.full === true, scope: input })
+    : handler;
   const handle = server.registerTool(
     toolName,
     toolRegistrationConfig({
       title: catalog.title,
       description,
-      inputSchema: effectiveSchema,
+      inputSchema: z.object(inputSchema),
       outputSchema: STDIO_OUTPUT_SCHEMAS[toolName] ?? LeioToolOutputSchema,
       annotations: catalog.annotations,
       extraMeta: { tool: toolName },
@@ -884,12 +757,48 @@ function registerLeioTool(name, description, inputSchema, handler) {
   return handle;
 }
 
-/** Live kind schemas; handlers read these at call time so the lazy
- * catalog upgrade swaps validation in without re-binding handlers. */
-const activeKindSchemas = makeKindSchemas(null);
-const kindToolHandles = new Map();
+const repositoryFields = {
+  repo_root: repoRootField,
+  index_path: indexPathField,
+  timeout_ms: timeoutMsField,
+};
 
-function registerAllTools() {
+function invokeRepositoryQuery(args, { repo_root, index_path, timeout_ms }) {
+  return invokeLeio(args, { repoRoot: repo_root, indexPath: index_path, timeoutMs: timeout_ms });
+}
+
+function kindToolFields(catalog) {
+  const kinds = makeKindSchemas(catalog);
+  return {
+    leio_code_find: { kind: kinds.find, ...queryFields.find, ...repositoryFields },
+    leio_code_explain: { kind: kinds.explain, ...queryFields.explain, ...repositoryFields },
+    leio_code_doctor: { kind: kinds.doctor, ...queryFields.doctor, ...repositoryFields },
+    leio_code_graph: { full: fullDiagnostics, kind: kinds.graph, ...queryFields.graph, ...repositoryFields },
+    leio_code_export: {
+      kind: kinds.export,
+      format: z.enum(EXPORT_FORMATS)
+        .describe("Output format for formal-context: bundle (sidecar JSONL), json (streamed document), arrow (IPC). Ignored for other kinds.")
+        .optional(),
+      object_kind: z.enum(EXPORT_OBJECT_KINDS)
+        .describe("Formal-context object projection. Rejected for other export kinds.")
+        .optional(),
+      out: z.string()
+        .describe("Destination for streamed formal-context output. Required for format=arrow; optional for format=json.")
+        .optional(),
+      output_dir: outputDirField,
+      ...repositoryFields,
+    },
+    leio_code_knowledge: {
+      kind: kinds.knowledge,
+      needle: z.string().describe("Search query. Optional for kind=status and kind=compile.").optional(),
+      repo_root: repoRootField,
+      timeout_ms: timeoutMsField,
+    },
+  };
+}
+
+const initialKindFields = kindToolFields(null);
+function registerAllTools(registerLeioTool) {
   registerLeioTool(
     "leio_code_task",
     "Agent-first durable coding tasks, local stdio only. review captures explicit sources including current uncommitted files into an isolated snapshot, starts read-only Codex with built-in integrity verification; no worktree preparation or verify_argv required. list also returns captured review receipts. prepare creates an explicit detached worktree from a committed base; source edits are excluded only with acknowledgment. submit requires task, worker and verify_argv: worker=codex without argv uses installed Codex with existing login/model, workspace-write sandbox and caller context. Explicit argv supports other workers. list/status/events/cancel observe or stop execution. result returns bounded inline patch, logs, verification and next action alongside full artifact paths. No bus or ambient agents. Worker output is untrusted evidence; review before accepting. See guide topic=tasks.",
@@ -954,9 +863,8 @@ async function runLeioArgs(args, timeout_ms) {
 }
 
 
-    "leio_code_status",
   registerLeioTool(
-  "leio_code_guide",
+    "leio_code_guide",
     "Explain when to use each LEIO Code tool family and provide short example queries.",
     {
       topic: guideTopicField,
@@ -1027,63 +935,8 @@ async function runLeioArgs(args, timeout_ms) {
   registerLeioTool(
     "leio_code_context",
     "Start a repository task here: provide task (or diff=true for uncommitted working-tree impact) and repo_root for ranked files, instructions, tests, provider identity, index coverage and limitations. Status and capabilities are optional diagnostics; a precise known file can go directly to graph. Read structuredContent.next_calls for direct definition opens and graph follow-ups pinned to the same repository and index. Use full=true only when exhaustive detail is needed.",
-    {
-      task: contextTaskField,
-      diff: contextDiffField,
-      full: z
-        .boolean()
-        .describe(
-          "Emit the exhaustive bundle (uncapped per-file entity lists, full workspace capabilities). Default is the diet shape.",
-        )
-        .optional(),
-      limit: z
-        .number()
-        .int()
-        .min(1)
-        .max(40)
-        .describe("Maximum number of ranked files/entities to include.")
-        .optional(),
-      repo_root: repoRootField,
-      index_path: indexPathField,
-      timeout_ms: timeoutMsField,
-    },
-    async (raw) => {
-      const input = z
-        .object({
-          task: contextTaskField,
-          diff: contextDiffField,
-          full: z.boolean().optional(),
-          limit: z.number().int().min(1).max(40).optional(),
-          repo_root: repoRootField,
-          index_path: indexPathField,
-          timeout_ms: timeoutMsField,
-        })
-        .parse(raw);
-
-      if (!input.diff && !input.task) {
-        throw new Error("task is required for leio_code_context unless diff=true");
-      }
-
-      const args = ["context"];
-      if (input.task) {
-        args.push(input.task);
-      }
-      if (input.diff) {
-        args.push("--diff");
-      }
-      if (input.full) {
-        args.push("--full");
-      }
-      if (input.limit) {
-        args.push("--limit", String(input.limit));
-      }
-
-      return invokeLeio(args, {
-        repoRoot: input.repo_root,
-        indexPath: input.index_path,
-        timeoutMs: input.timeout_ms,
-      });
-    },
+    { ...queryFields.context, ...repositoryFields },
+    async input => invokeRepositoryQuery(contextArguments(input), input),
   );
 
   registerLeioTool(
@@ -1114,255 +967,43 @@ async function runLeioArgs(args, timeout_ms) {
   registerLeioTool(
     "leio_code_find",
     "PREFERRED over Grep/Glob for code lookups. Finds symbols, env vars, Redis keys, deploy targets, cartridges, API routes, Docker services, binaries, routes, and callers with exact file:line evidence. Supports format=jsonld and where=<jq-subset> filtering.",
-    {
-      kind: activeKindSchemas.find,
-      needle: needleField,
-      method: findMethodField,
-      format: queryOutputFormatField,
-      where: whereFilterField,
-      repo_root: repoRootField,
-      index_path: indexPathField,
-      timeout_ms: timeoutMsField,
-    },
-    async (raw) => {
-      const input = z
-        .object({
-          kind: activeKindSchemas.find,
-          needle: needleField,
-          method: findMethodField,
-          format: queryOutputFormatField,
-          where: whereFilterField,
-          repo_root: repoRootField,
-          index_path: indexPathField,
-          timeout_ms: timeoutMsField,
-        })
-        .parse(raw);
-
-      if (input.kind !== "binary" && input.kind !== "route" && !input.needle) {
-        throw new Error(`needle is required for find kind "${input.kind}"`);
-      }
-
-      const args = ["find", input.kind];
-      if (input.needle) {
-        args.push(input.needle);
-      }
-      if (input.method) {
-        args.push("--method", input.method);
-      }
-      if (input.format) {
-        args.push("--format", input.format);
-      }
-      if (input.where) {
-        args.push("--where", input.where);
-      }
-
-      return invokeLeio(args, {
-        repoRoot: input.repo_root,
-        indexPath: input.index_path,
-        timeoutMs: input.timeout_ms,
-      });
-    },
+    initialKindFields.leio_code_find,
+    async input => invokeRepositoryQuery(lookupArguments("find", input), input),
   );
 
   registerLeioTool(
     "leio_code_explain",
     "Deep operational explanation with evidence and lineage. Use for deploy targets (profile, cartridges, health checks, rollback), env vars (who reads/writes, operational meaning), Redis keys (state semantics), cartridges (where deployed, integrations), binaries, or HTTP routes. Supports format=jsonld and where=<jq-subset> filtering.",
-    {
-      kind: activeKindSchemas.explain,
-      needle: z
-        .string()
-        .describe("Target to explain.")
-        .optional(),
-      format: queryOutputFormatField,
-      where: whereFilterField,
-      repo_root: repoRootField,
-      index_path: indexPathField,
-      timeout_ms: timeoutMsField,
-    },
-    async (raw) => {
-      const input = z
-        .object({
-          kind: activeKindSchemas.explain,
-          needle: z.string().optional(),
-          format: queryOutputFormatField,
-          where: whereFilterField,
-          repo_root: repoRootField,
-          index_path: indexPathField,
-          timeout_ms: timeoutMsField,
-        })
-        .parse(raw);
-
-      if (!input.needle) {
-        throw new Error(`needle is required for explain kind "${input.kind}"`);
-      }
-
-      const args = ["explain", input.kind];
-      if (input.needle) {
-        args.push(input.needle);
-      }
-      if (input.format) {
-        args.push("--format", input.format);
-      }
-      if (input.where) {
-        args.push("--where", input.where);
-      }
-
-      return invokeLeio(args, {
-        repoRoot: input.repo_root,
-        indexPath: input.index_path,
-        timeoutMs: input.timeout_ms,
-      });
-    },
+    initialKindFields.leio_code_explain,
+    async input => invokeRepositoryQuery(lookupArguments("explain", input), input),
   );
 
   registerLeioTool(
     "leio_code_doctor",
     "CI-grade architectural audit. Detects contract drift across deploy targets, auth chains, session state, events, cartridge boundaries, egress, Redis hygiene, gateway boundaries, frontend congruence, TypeScript config anchors, LEIO Code self-contracts, flight protocol, and more. Run kind=all for full sweep, targeted doctors, or explain:<rule>/explain-list/suggest:<rule>/triage/playbook/playbook-sync. Pass format=sarif for SARIF 2.1.0 output.",
-    {
-      kind: activeKindSchemas.doctor,
-      format: doctorFormatField,
-      repo_root: repoRootField,
-      index_path: indexPathField,
-      timeout_ms: timeoutMsField,
-    },
-    async (raw) => {
-      const input = z
-        .object({
-          kind: activeKindSchemas.doctor,
-          format: doctorFormatField,
-          repo_root: repoRootField,
-          index_path: indexPathField,
-          timeout_ms: timeoutMsField,
-        })
-        .parse(raw);
-
-      const args = ["doctor", input.kind];
-      if (input.format === "sarif") {
-        args.push("--format", "sarif");
-      }
-
-      return invokeLeio(args, {
-        repoRoot: input.repo_root,
-        indexPath: input.index_path,
-        timeoutMs: input.timeout_ms,
-      });
-    },
+    initialKindFields.leio_code_doctor,
+    async input => invokeRepositoryQuery(doctorArguments(input), input),
   );
 
   registerLeioTool(
     "leio_code_audit",
     "Composite pre-deploy audit: status snapshot + every doctor + capabilities (CLI `leio-code audit`). Prefer this over leio_code_doctor when you need the full rollup. Pass strict=true for non-zero exit on warnings (same as --strict).",
-    {
-      strict: z
-        .boolean()
-        .default(false)
-        .describe("When true, fail if any doctor reports a warning (CLI --strict)."),
-      format: z
-        .enum(["markdown", "json"])
-        .default("markdown")
-        .describe("Report format."),
-      repo_root: repoRootField,
-      index_path: indexPathField,
-      timeout_ms: timeoutMsField,
-    },
-    async (raw) => {
-      const input = z
-        .object({
-          strict: z.boolean().default(false),
-          format: z.enum(["markdown", "json"]).default("markdown"),
-          repo_root: repoRootField,
-          index_path: indexPathField,
-          timeout_ms: timeoutMsField,
-        })
-        .parse(raw);
-
-      const args = ["audit", "--format", input.format];
-      if (input.strict) {
-        args.push("--strict");
-      }
-      return invokeLeio(args, {
-        repoRoot: input.repo_root,
-        indexPath: input.index_path,
-        timeoutMs: input.timeout_ms ?? defaultTimeoutMs,
-      });
-    },
+    { ...queryFields.audit, ...repositoryFields },
+    async input => invokeRepositoryQuery(auditArguments(input), input),
   );
 
   registerLeioTool(
     "leio_code_graph",
     "Structural code topology: callers, callees, callsites, symbols and imports. Use returned symbol URNs to resolve duplicate names; next_calls carry exact IDs and the current repository/index into graph queries or a navigation cursor. FCA similarity is separate from call/import evidence. PREFERRED over manual grep for call-chain and dependency questions.",
-    {
-      kind: activeKindSchemas.graph,
-      needle: optionalNeedleField,
-      repo_root: repoRootField,
-      index_path: indexPathField,
-      timeout_ms: timeoutMsField,
-    },
-    async (raw) => {
-      const input = z
-        .object({
-          kind: activeKindSchemas.graph,
-          needle: optionalNeedleField,
-          repo_root: repoRootField,
-          index_path: indexPathField,
-          timeout_ms: timeoutMsField,
-        })
-        .parse(raw);
-
-      if (input.kind !== "dead-code" && !input.needle) {
-        throw new Error(`graph kind ${input.kind} requires needle`);
-      }
-      const args = ["graph", input.kind];
-      if (input.needle) {
-        args.push(input.needle);
-      }
-      return invokeLeio(args, {
-        repoRoot: input.repo_root,
-        indexPath: input.index_path,
-        timeoutMs: input.timeout_ms,
-      });
-    },
+    initialKindFields.leio_code_graph,
+    async input => invokeRepositoryQuery(graphArguments(input), input),
   );
 
   registerLeioTool(
     "leio_code_export",
     "Export LEIO Code formal-context, code-graph, node-row Arrow, or hypergraph (incidence JSON) artifacts for downstream FCA, RDF, graph, or retrieval workflows.",
-    {
-      kind: activeKindSchemas.export,
-      format: z
-        .enum(EXPORT_FORMATS)
-        .describe(
-          "Output format for formal-context: bundle (sidecar JSONL), json (streamed document), arrow (IPC). Ignored for other kinds.",
-        )
-        .optional(),
-      object_kind: z
-        .enum(EXPORT_OBJECT_KINDS)
-        .describe("Formal-context object projection. Rejected for other export kinds.")
-        .optional(),
-      out: z
-        .string()
-        .describe(
-          "Destination for streamed formal-context output. Required for format=arrow; optional for format=json.",
-        )
-        .optional(),
-      output_dir: outputDirField,
-      repo_root: repoRootField,
-      index_path: indexPathField,
-      timeout_ms: timeoutMsField,
-    },
-    async (raw) => {
-      const input = z
-        .object({
-          kind: activeKindSchemas.export,
-          format: z.enum(EXPORT_FORMATS).optional(),
-          object_kind: z.enum(EXPORT_OBJECT_KINDS).optional(),
-          out: z.string().optional(),
-          output_dir: outputDirField,
-          repo_root: repoRootField,
-          index_path: indexPathField,
-          timeout_ms: timeoutMsField,
-        })
-        .parse(raw);
+    initialKindFields.leio_code_export,
+    async (input) => {
 
       const args = ["export", input.kind];
       if (input.format) {
@@ -1501,24 +1142,12 @@ async function runLeioArgs(args, timeout_ms) {
       repo_root: repoRootField,
       index_path: indexPathField,
       timeout_ms: timeoutMsField,
+      full: fullDiagnostics,
+      source_offset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+      source_lines: z.number().int().min(1).max(120).optional(),
+      follow: z.boolean().optional().describe("For callers/callees/neighbors, move only if exactly one target exists. Ambiguity returns candidates."),
     },
-    async (raw) => {
-      const input = z
-        .object({
-          kind: z.enum(NAV_KINDS),
-          follow: z.boolean().optional(),
-          source_offset:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
-          source_lines:z.number().int().min(1).max(120).optional(),
-          needle: z.string().optional(),
-          index: z.number().int().min(0).optional(),
-          limit: z.number().int().min(1).max(100).optional(),
-          offset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
-          session: navSessionField,
-          repo_root: repoRootField,
-          index_path: indexPathField,
-          timeout_ms: timeoutMsField,
-        })
-        .parse(raw);
+    async (input) => {
       const args = ["nav", input.kind];
       if (input.follow) args.push("--follow");
       if (input.source_offset !== undefined) args.push("--source-offset",String(input.source_offset));
@@ -1547,24 +1176,8 @@ async function runLeioArgs(args, timeout_ms) {
   registerLeioTool(
     "leio_code_knowledge",
     "Query the compiled markdown/wiki knowledge base, or the formal SPARQL graph. Local Arrow store (`.leio-code/exports/knowledge-v1`), fully offline. kind=explain grounds in SPARQL (or refuses) and attaches the lattice trail (IRI, heading, functor). kind=sparql runs raw SPARQL. kind=compile rebuilds the wiki plus formal.nq. kind=status includes meta.formal. Adaptive/text remain lexical. Pin repo_root; set LEIO_SESSION when two agents share a tree.",
-    {
-      kind: activeKindSchemas.knowledge,
-      needle: z
-        .string()
-        .describe("Search query. Optional for kind=status and kind=compile.")
-        .optional(),
-      repo_root: repoRootField,
-      timeout_ms: timeoutMsField,
-    },
-    async (raw) => {
-      const input = z
-        .object({
-          kind: activeKindSchemas.knowledge,
-          needle: z.string().optional(),
-          repo_root: repoRootField,
-          timeout_ms: timeoutMsField,
-        })
-        .parse(raw);
+    initialKindFields.leio_code_knowledge,
+    async (input) => {
 
       if (input.kind !== "status" && input.kind !== "compile" && !input.needle) {
         throw new Error(`needle is required for knowledge kind "${input.kind}"`);
@@ -1821,94 +1434,34 @@ async function runLeioArgs(args, timeout_ms) {
  * answers `capabilities --catalog`. Runs behind the lazy gate on the first
  * tools/list or tools/call; a failed catalog keeps the permissive schemas.
  */
-async function upgradeToolSchemas() {
+async function upgradeToolSchemas(kindToolHandles) {
   const resolvedCatalog = await resolveKindCatalog();
   if (!resolvedCatalog) {
     return;
   }
-  Object.assign(activeKindSchemas, makeKindSchemas(resolvedCatalog));
-  const upgrades = {
-    leio_code_find: {
-      kind: activeKindSchemas.find,
-      needle: needleField,
-      method: findMethodField,
-      format: queryOutputFormatField,
-      where: whereFilterField,
-      repo_root: repoRootField,
-      index_path: indexPathField,
-      timeout_ms: timeoutMsField,
-    },
-    leio_code_explain: {
-      kind: activeKindSchemas.explain,
-      needle: z.string().describe("Target to explain.").optional(),
-      format: queryOutputFormatField,
-      where: whereFilterField,
-      repo_root: repoRootField,
-      index_path: indexPathField,
-      timeout_ms: timeoutMsField,
-    },
-    leio_code_doctor: {
-      kind: activeKindSchemas.doctor,
-      format: doctorFormatField,
-      repo_root: repoRootField,
-      index_path: indexPathField,
-      timeout_ms: timeoutMsField,
-    },
-    leio_code_graph: {
-      full: z.boolean().optional().describe("Return complete diagnostics; default is a compact editing packet."),
-      kind: activeKindSchemas.graph,
-      needle: optionalNeedleField,
-      repo_root: repoRootField,
-      index_path: indexPathField,
-      timeout_ms: timeoutMsField,
-    },
-    leio_code_export: {
-      kind: activeKindSchemas.export,
-      format: z
-        .enum(EXPORT_FORMATS)
-        .describe(
-          "Output format for formal-context: bundle (sidecar JSONL), json (streamed document), arrow (IPC). Ignored for other kinds.",
-        )
-        .optional(),
-      object_kind: z
-        .enum(EXPORT_OBJECT_KINDS)
-        .describe(
-          "Formal-context object projection. Rejected for other export kinds.",
-        )
-        .optional(),
-      out: z
-        .string()
-        .describe(
-          "Destination for streamed formal-context output. Required for format=arrow; optional for format=json.",
-        )
-        .optional(),
-      output_dir: outputDirField,
-      repo_root: repoRootField,
-      index_path: indexPathField,
-      timeout_ms: timeoutMsField,
-    },
-    leio_code_knowledge: {
-      kind: activeKindSchemas.knowledge,
-      needle: z
-        .string()
-        .describe("Search query. Optional for kind=status and kind=compile.")
-        .optional(),
-      repo_root: repoRootField,
-      timeout_ms: timeoutMsField,
-    },
-  };
+  const upgrades = kindToolFields(resolvedCatalog);
   for (const [toolName, paramsSchema] of Object.entries(upgrades)) {
-    kindToolHandles.get(toolName)?.update({ paramsSchema });
+    kindToolHandles.get(toolName)?.update({ paramsSchema: z.object(paramsSchema) });
   }
 }
 
-registerAllTools();
-installLazyToolAccess(server, upgradeToolSchemas);
-installModernProtocol(server, {
-  implementation: IMPLEMENTATION_STDIO,
-  capabilities: stdioServerOptions().capabilities,
-  instructions: stdioServerOptions().instructions,
-});
+const transport = new DualEraStdioTransport();
+function createStdioServer({ era }) {
+  const options = stdioServerOptions();
+  // Desktop clients negotiate a dated revision through initialize. Restrict
+  // older revisions to stdio, never to stateless HTTP or server/discover.
+  options.supportedProtocolVersions.push(...STDIO_FALLBACK_VERSIONS);
+  if (era === "modern") options.capabilities.resources.subscribe = true;
+  const server = new McpServer(IMPLEMENTATION_STDIO, options);
+  transport.indexResources?.close();
+  transport.indexResources = era === "modern" ? indexResources(server) : undefined;
+  const handles = new Map();
+  registerAllTools(registerLeioTool.bind(null, server, handles));
+  installViews(server);
+  installLazyToolAccess(server, () => upgradeToolSchemas(handles));
+  installModernProtocol(server, { indexes: transport.indexResources });
+  return server;
+}
 
 process.on("uncaughtException", (error) => {
   logStartupError("uncaught-exception", error);
@@ -1921,11 +1474,12 @@ process.on("unhandledRejection", (reason) => {
   );
 });
 
-const transport = new StdioServerTransport();
-try {
-  await server.connect(transport);
-} catch (error) {
-  logStartupError("connect", error);
-  throw error;
+const service = serveStdio(createStdioServer, {
+  transport,
+  maxSubscriptions: 64,
+  onerror: error => logStartupError("transport", error),
+});
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.once(signal, () => void service.close().finally(() => process.exit(0)));
 }
 console.error("[LEIO Code] MCP server running on stdio");

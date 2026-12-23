@@ -116,11 +116,10 @@ impl<'a> Inventory<'a> {
                     || parent.kind() == "declaration_list"
                         && parent.parent().is_some_and(|n| n.kind() == "mod_item")
             });
-            if module_level && let Some(name) = node.child_by_field_name("name") {
-                let name = text(name, source).trim();
-                if name.is_empty() {
-                    return;
-                }
+            if module_level
+                && let Some((_, name)) =
+                    crate::parser_support::declaration(SourceLanguage::Rust, node, source)
+            {
                 self.owners
                     .entry(name.to_owned())
                     .and_modify(|p| *p = None)

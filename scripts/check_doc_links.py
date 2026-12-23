@@ -88,6 +88,14 @@ def _is_nested_worktree(path: Path, root: Path) -> bool:
         parts = path.relative_to(root).parts
     except ValueError:
         return False
+    # A linked checkout can contain documentation from a different revision.
+    # Keep scanning ordinary directories and a checkout selected as the root.
+    if len(parts) >= 3 and parts[0] == ".worktrees":
+        marker = root / parts[0] / parts[1] / ".git"
+        if marker.is_file() and not marker.is_symlink():
+            with marker.open("rb") as source:
+                if source.read(8) == b"gitdir: ":
+                    return True
     return any(parts[index : index + 2] == (".claude", "worktrees") for index in range(len(parts) - 1))
 
 

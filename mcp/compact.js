@@ -5,6 +5,14 @@ function formatCompactText(toolFamily, lean) {
   const lines = [typeof lean.summary === "string" ? lean.summary : "LEIO result"];
   if (toolFamily === "context") {
     const ctx = lean.entities?.[0] ?? {};
+    if (ctx.read_plan) {
+      lines.push(`Reading plan uses ${ctx.read_plan.source_bytes} of ${ctx.read_plan.budget_bytes} source bytes`);
+      for (const f of ctx.read_plan.files) {
+        const ranges = f.ranges.map(r => `${r.start_line}-${r.end_line}`).join(", ");
+        lines.push(`- [${f.role}] ${f.path} lines ${ranges}`);
+      }
+      lines.push("Original file ranking");
+    }
     for (const f of ctx.files_to_read ?? []) {
       const syms = (f.symbols ?? []).map(s => `${s.name}:${s.line ?? "?"}`).join(", ");
       lines.push(`- ${f.path}${syms ? ` [${syms}]` : ""}`);
@@ -44,9 +52,16 @@ export function compactEditingResult(result, {full = false, scope = {}} = {}) {
     const context = envelope.entities?.[0] ?? {};
     const rankedFiles = context.files_to_read ?? [];
     const visibleFiles = rankedFiles.slice(0, scope.limit ?? 5);
-    lean.entities = [{...pick(context,["task","diff_summary","instruction_sources","memory_sources","verification_anchors","tests_to_run","risk_notes"]),
+    lean.entities = [{...pick(context,["task","diff_summary","instruction_sources","memory_sources","verification_anchors","tests_to_run","risk_notes","read_plan"]),
       files_to_read:visibleFiles.map(row => ({...pick(row,["path","language","reasons"]),symbols:row.symbols?.slice(0,3)})),
       omitted_files:rankedFiles.length-visibleFiles.length}];
+    const codec = context.selection_policy?.codec;
+    if (codec) {
+      // Keep the model identity and fit state visible without the full trace.
+      const receipt = pick(codec, ["requested", "status", "mode", "cache", "files_with_bonus"]);
+      if (codec.model) receipt.model = pick(codec.model, ["model_id", "width", "student"]);
+      lean.entities[0].selection_policy = {codec: receipt};
+    }
     lean.meta = pick(envelope.meta,["workspace_profile"]);
   } else if (original.tool_family === "nav") {
     const current = envelope.entities?.find(row => row.role === "current");

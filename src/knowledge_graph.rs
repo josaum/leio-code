@@ -535,17 +535,17 @@ fn insert_heading_alignment(
             Literal::new_simple_literal(&object.title),
             graph.clone(),
         ))?;
+        let evidence_iri = format!(
+            "{}#line={}",
+            crate::jsonld::file_iri(&repo_root.join(&object.path).to_string_lossy()),
+            object.line
+        );
         insert_statement_provenance(
             store,
             section.clone().into(),
             &heading_pred,
             Literal::new_simple_literal(&object.heading_path).into(),
-            &format!(
-                "file://{}/{}#line={}",
-                repo_root.display(),
-                object.path,
-                object.line
-            ),
+            &evidence_iri,
         )?;
         provenance += 1;
         if let Some(membership) = lattice.memberships.get(&object.id)
@@ -573,7 +573,8 @@ fn insert_functor_witnesses(
     let preserved = named(format!("{KNOWLEDGE_NS}preserved"))?;
     let total = named(format!("{KNOWLEDGE_NS}total"))?;
     let name_pred = named(format!("{KNOWLEDGE_NS}functorName"))?;
-    let lattice_evidence = format!("file://{}", lattice::lattice_path(repo_root).display());
+    let lattice_evidence =
+        crate::jsonld::file_iri(&lattice::lattice_path(repo_root).to_string_lossy());
     let mut provenance = 0usize;
     for witness in [&lattice.functor, &lattice.heading_functor] {
         if witness.name.is_empty() {
@@ -1000,5 +1001,45 @@ mod tests {
             QueryResults::Solutions(solutions) => assert_eq!(solutions.count(), 1),
             _other => panic!("expected solutions"),
         }
+    }
+
+    #[test]
+    fn heading_alignment_percent_encodes_spaces_in_evidence_iri() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let artifact = LatticeArtifact {
+            heading_objects: vec![crate::lattice::HeadingObject {
+                id: "sec-ai-skills".into(),
+                path: "dbt/AI skills.md".into(),
+                title: "AI skills".into(),
+                heading_path: "AI skills".into(),
+                line: 1,
+            }],
+            ..Default::default()
+        };
+        let store = Store::new().expect("store");
+        let graph = GraphName::DefaultGraph;
+        let (aligned, provenance) =
+            insert_heading_alignment(&store, dir.path(), &artifact, &graph).expect("align");
+        assert_eq!(aligned, 1);
+        assert_eq!(provenance, 1);
+        let results = store
+            .sparql_query(
+                "PREFIX prov: <http://www.w3.org/ns/prov#>
+                 SELECT ?src WHERE { ?r prov:wasDerivedFrom ?src }",
+            )
+            .expect("provenance query");
+        let mut sources = Vec::new();
+        if let QueryResults::Solutions(solutions) = results {
+            for solution in solutions {
+                let row = solution.expect("row");
+                sources.push(term_text(row.get("src")));
+            }
+        }
+        assert_eq!(sources.len(), 1);
+        assert!(
+            sources[0].ends_with("/dbt/AI%20skills.md#line=1"),
+            "unexpected evidence IRI: {}",
+            sources[0]
+        );
     }
 }

@@ -9,8 +9,7 @@ Verified against `leio-code --help` and the stdio MCP registration in
 When MCP is available, prefer it for the overlapping surface (warm index). Use
 CLI only for the rows below, CI exit-code gates, or when MCP transport is down.
 
-Wire-level contract (initialize, tools, `isError` vs protocol errors):
-[MCP-SPEC-2025-11-25.md](MCP-SPEC-2025-11-25.md).
+The [MCP wire contract](MCP-SPEC-2025-11-25.md) covers discovery, legacy initialization, caching, completions and tool errors.
 
 ---
 

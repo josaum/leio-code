@@ -3,7 +3,7 @@
  *
  * Latest: 2026-07-28 (stateless core, server/discover, resultType).
  * Legacy: 2025-11-25 (initialize handshake) — still served so current
- * hosts (Grok / Claude / Cursor / SDK 1.30) keep working.
+ * hosts using the 2025 handshake keep working.
  *
  * Authoritative schema:
  *   schema/2026-07-28/schema.ts in the MCP spec tree
@@ -15,34 +15,18 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { z } from "zod";
+import { ProtocolError, ProtocolErrorCode, createRequestStateCodec } from "@modelcontextprotocol/server";
+import { registerReview, REVIEW_PROMPT } from "./review-completion.js";
+
+import { withRequestSignal } from "./cli-process.js";
+import { toolInput, toolProgress } from "./tool-interaction.js";
 import {
-  ErrorCode,
-  InitializeRequestSchema,
-  McpError,
-} from "@modelcontextprotocol/sdk/types.js";
+  LEGACY_PROTOCOL_VERSION, PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS, STDIO_FALLBACK_VERSIONS,
+} from "./wire-2026.js";
+export * from "./wire-2026.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pkg = JSON.parse(readFileSync(join(here, "package.json"), "utf8"));
-
-/** schema.ts `LATEST_PROTOCOL_VERSION` for 2026-07-28. */
-export const PROTOCOL_VERSION = "2026-07-28";
-
-/** Handshake-based revision still served to SDK 1.x / current hosts. */
-export const LEGACY_PROTOCOL_VERSION = "2025-11-25";
-
-export const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze([
-  PROTOCOL_VERSION,
-  LEGACY_PROTOCOL_VERSION,
-]);
-
-/**
- * MCP 2026-07-28 reserved JSON-RPC error codes (-32020 to -32099).
- * See https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning
- */
-export const MCP_ERROR_HEADER_MISMATCH = -32020;
-export const MCP_ERROR_MISSING_REQUIRED_CLIENT_CAPABILITY = -32021;
-export const MCP_ERROR_UNSUPPORTED_PROTOCOL_VERSION = -32022;
 
 export const SPEC_URL =
   "https://modelcontextprotocol.io/specification/2026-07-28";
@@ -116,7 +100,7 @@ export const INSTRUCTIONS_STDIO = [
 
 export const INSTRUCTIONS_APPS_SDK = [
   "This is the hosted LEIO Code MCP app. Prefer inspect_repository_status, inspect_repository_capabilities, then guide_repository_tools if the next tool is unclear.",
-  "Pass repo_url (allowlisted HTTPS or owner/repo) or select_repository_target for the session. Do not invent absolute server repo_root paths.",
+  "Pass repo_url (allowlisted HTTPS or owner/repo) and optional git_ref on each request. Legacy clients can also select_repository_target for their session. Do not invent absolute server repo_root paths.",
   "search_repository is find. graph_repository is the call/import graph. explain_repository is lineage. audit_repository_contracts is one doctor family. audit_repository_rollup is the composite CLI audit.",
   "search_repository_memory is local Arrow semantic retrieval, not a SPARQL proof.",
   "Auth failures and CLI failures return CallToolResult.isError=true so you can self-correct. Unknown tools stay JSON-RPC errors.",
@@ -125,13 +109,12 @@ export const INSTRUCTIONS_APPS_SDK = [
 
 /**
  * Servers that expose tools MUST declare the tools capability.
- * We do not emit notifications/tools/list_changed, so listChanged is omitted
- * (schema default: server will not send list-changed notifications).
+ * Opt out explicitly because SDK v2 defaults to automatic notifications.
  */
-export const TOOLS_CAPABILITY = {};
+export const TOOLS_CAPABILITY = { listChanged: false };
 
 /** Apps SDK also serves the ChatGPT widget resource. No listChanged. */
-export const RESOURCES_CAPABILITY = {};
+export const RESOURCES_CAPABILITY = { listChanged: false };
 
 /**
  * schema.ts ToolExecution.taskSupport.
@@ -335,7 +318,8 @@ export function protocolMeta(
 ) {
   const extraMeta =
     extra && typeof extra === "object" && !Array.isArray(extra) ? extra : {};
-  const effectiveVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(negotiatedVersion)
+  const effectiveVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(negotiatedVersion) ||
+    STDIO_FALLBACK_VERSIONS.includes(negotiatedVersion)
     ? negotiatedVersion
     : PROTOCOL_VERSION;
   const serverInfo = {
@@ -347,167 +331,12 @@ export function protocolMeta(
     ...(Array.isArray(implementation.icons) ? { icons: implementation.icons } : {}),
   };
   return {
+    ...extraMeta,
     "io.modelcontextprotocol/protocolVersion": effectiveVersion,
     "io.modelcontextprotocol/serverInfo": serverInfo,
     "io.leio/mcpProtocolVersion": effectiveVersion,
     "io.leio/mcpSpec": SPEC_URL,
-    ...extraMeta,
   };
-}
-
-/**
- * Extract the per-request protocol version from `params._meta["io.modelcontextprotocol/protocolVersion"]`
- * when present.
- */
-export function extractRequestProtocolVersion(request) {
-  const raw = request?.params?._meta?.["io.modelcontextprotocol/protocolVersion"];
-  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
-}
-
-/**
- * Enforce MCP 2026-07-28 per-request protocol version negotiation.
- * Requests without an explicit `_meta["io.modelcontextprotocol/protocolVersion"]`
- * are accepted (dual-era 2025-11-25 compatibility). When an explicit version is
- * provided and is not in `SUPPORTED_PROTOCOL_VERSIONS`, throw JSON-RPC `-32022`
- * (`UnsupportedProtocolVersionError`) with `{ supported, requested }`.
- */
-export function assertSupportedRequestProtocolVersion(request) {
-  const requested = extractRequestProtocolVersion(request);
-  if (requested && !SUPPORTED_PROTOCOL_VERSIONS.includes(requested)) {
-    throw new McpError(
-      MCP_ERROR_UNSUPPORTED_PROTOCOL_VERSION,
-      "Unsupported protocol version",
-      {
-        supported: [...SUPPORTED_PROTOCOL_VERSIONS],
-        requested,
-      },
-    );
-  }
-  return requested ?? PROTOCOL_VERSION;
-}
-
-function getHeaderValue(headers, name) {
-  if (!headers || typeof headers !== "object") {
-    return null;
-  }
-  if (typeof headers.get === "function") {
-    const val = headers.get(name);
-    return typeof val === "string" && val.trim() ? val.trim() : null;
-  }
-  const lower = name.toLowerCase();
-  for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() === lower) {
-      if (Array.isArray(v)) {
-        return typeof v[0] === "string" && v[0].trim() ? v[0].trim() : null;
-      }
-      return typeof v === "string" && v.trim() ? v.trim() : null;
-    }
-  }
-  return null;
-}
-
-/**
- * True when an incoming HTTP POST payload is a stateless 2026-07-28 request
- * (no `Mcp-Session-Id` header and no legacy `initialize` handshake message).
- */
-export function isStatelessHttpRequest({ headers, body } = {}) {
-  const sessionId = getHeaderValue(headers, "mcp-session-id");
-  if (sessionId) {
-    return false;
-  }
-  const messages = Array.isArray(body) ? body : body ? [body] : [];
-  if (messages.length === 0) {
-    return false;
-  }
-  return !messages.some(
-    (msg) => msg && typeof msg === "object" && msg.method === "initialize",
-  );
-}
-
-/**
- * Validate Streamable HTTP protocol headers against request body `_meta` per
- * MCP 2026-07-28 (`-32020` HeaderMismatch and `-32022` UnsupportedProtocolVersion).
- * Returns `null` when valid, or `{ status: 400, body: <JSON-RPC error> }`.
- */
-export function validateHttpProtocolRequest({ headers, body } = {}) {
-  const headerVersion = getHeaderValue(headers, "mcp-protocol-version");
-  const messages = Array.isArray(body) ? body : body && typeof body === "object" ? [body] : [];
-  const firstId =
-    messages.find((msg) => msg && typeof msg === "object" && "id" in msg)?.id ??
-    null;
-
-  for (const msg of messages) {
-    if (!msg || typeof msg !== "object") continue;
-    const metaVersion = extractRequestProtocolVersion(msg);
-    if (headerVersion && metaVersion && headerVersion !== metaVersion) {
-      return {
-        status: 400,
-        body: {
-          jsonrpc: "2.0",
-          id: msg.id ?? firstId,
-          error: {
-            code: MCP_ERROR_HEADER_MISMATCH,
-            message:
-              "HeaderMismatch: MCP-Protocol-Version header does not match _meta['io.modelcontextprotocol/protocolVersion']",
-            data: {
-              header: headerVersion,
-              meta: metaVersion,
-            },
-          },
-        },
-      };
-    }
-    if (
-      metaVersion &&
-      msg.method !== "server/discover" &&
-      msg.method !== "initialize" &&
-      !SUPPORTED_PROTOCOL_VERSIONS.includes(metaVersion)
-    ) {
-      return {
-        status: 400,
-        body: {
-          jsonrpc: "2.0",
-          id: msg.id ?? firstId,
-          error: {
-            code: MCP_ERROR_UNSUPPORTED_PROTOCOL_VERSION,
-            message: "Unsupported protocol version",
-            data: {
-              supported: [...SUPPORTED_PROTOCOL_VERSIONS],
-              requested: metaVersion,
-            },
-          },
-        },
-      };
-    }
-  }
-
-  const isDiscoverOnly =
-    messages.length > 0 &&
-    messages.every((msg) => msg && typeof msg === "object" && msg.method === "server/discover");
-
-  if (
-    headerVersion &&
-    !isDiscoverOnly &&
-    !SUPPORTED_PROTOCOL_VERSIONS.includes(headerVersion)
-  ) {
-    return {
-      status: 400,
-      body: {
-        jsonrpc: "2.0",
-        id: firstId,
-        error: {
-          code: MCP_ERROR_UNSUPPORTED_PROTOCOL_VERSION,
-          message: "Unsupported protocol version",
-          data: {
-            supported: [...SUPPORTED_PROTOCOL_VERSIONS],
-            requested: headerVersion,
-          },
-        },
-      },
-    };
-  }
-
-  return null;
 }
 
 function errorMessage(error) {
@@ -556,9 +385,9 @@ function serializeStructuredContent(structuredContent) {
 
 /**
  * Normalize a handler return into a CallToolResult:
- * - `resultType` is `complete` (2026-07-28 MUST)
+ * - only terminal results get the LEIO execution envelope
  * - `content` is always a non-empty ContentBlock array
- * - `structuredContent` is an object when present
+ * - `structuredContent` may carry any JSON value
  * - structured results are also serialized into a text block when the
  *   handler did not already provide text (spec SHOULD dual-write)
  * - CLI / business failures set `isError: true` (not a JSON-RPC error)
@@ -570,19 +399,17 @@ export function finalizeCallToolResult(
   negotiatedVersion = PROTOCOL_VERSION,
 ) {
   if (!result || typeof result !== "object" || Array.isArray(result)) {
-    return executionErrorResult("Tool handler returned a non-object result");
+    result = executionErrorResult("Tool handler returned a non-object result");
   }
+  // Preserve the SDK's discriminated union. A pending request or task has
+  // neither a terminal content block nor a cache lifetime.
+  if (result.resultType === "input_required" || result.resultType === "task") return result;
 
-  const structured =
-    result.structuredContent &&
-    typeof result.structuredContent === "object" &&
-    !Array.isArray(result.structuredContent)
-      ? result.structuredContent
-      : undefined;
+  const structured = result.structuredContent;
 
   const failed =
     result.isError === true ||
-    (structured !== undefined && structured.ok === false);
+    (structured?.ok === false);
 
   let content = Array.isArray(result.content)
     ? result.content.filter(
@@ -610,10 +437,7 @@ export function finalizeCallToolResult(
     content,
     ...(structured !== undefined ? { structuredContent: structured } : {}),
     isError: failed,
-    _meta: {
-      ...protocolMeta(extraMeta, implementation, negotiatedVersion),
-      ...(result._meta && typeof result._meta === "object" ? result._meta : {}),
-    },
+    _meta: protocolMeta({ ...result._meta, ...extraMeta }, implementation, negotiatedVersion),
   };
 }
 
@@ -627,6 +451,7 @@ export function wrapToolHandler(handler, implementation = IMPLEMENTATION_STDIO) 
       const result = await handler(...args);
       return finalizeCallToolResult(result, {}, implementation);
     } catch (error) {
+      if (error instanceof ProtocolError) throw error;
       return finalizeCallToolResult(
         executionErrorResult(error),
         {},
@@ -658,271 +483,113 @@ export function toolRegistrationConfig({
   };
 }
 
+export const CACHE_HINTS = Object.freeze({
+  "server/discover": { ttlMs: 3_600_000, cacheScope: "public" },
+  "tools/list": { ttlMs: TOOLS_LIST_TTL_MS, cacheScope: "public" },
+  "prompts/list": { ttlMs: 300_000, cacheScope: "public" },
+  "resources/list": { ttlMs: 300_000, cacheScope: "public" },
+  "resources/templates/list": { ttlMs: 300_000, cacheScope: "public" },
+  "resources/read": { ttlMs: 0, cacheScope: "private" },
+});
+
+// One key per process, shared by the per-POST HTTP server instances. The
+// binding is opaque and never places credentials into the wire payload.
+export const requestStates = createRequestStateCodec({
+  key: crypto.getRandomValues(new Uint8Array(32)),
+  ttlSeconds: 300,
+  bind: ctx => JSON.stringify([ctx.mcpReq.method, ctx.http?.authInfo?.token ?? null]),
+});
+
 export function stdioServerOptions() {
   return {
+    supportedProtocolVersions: [...SUPPORTED_PROTOCOL_VERSIONS],
     capabilities: {
-      tools: TOOLS_CAPABILITY,
+      tools: { ...TOOLS_CAPABILITY },
+      prompts: { listChanged: false },
+      resources: { ...RESOURCES_CAPABILITY },
+      completions: {},
     },
+    cacheHints: CACHE_HINTS,
+    requestState: { verify: requestStates.verify },
     instructions: INSTRUCTIONS_STDIO,
   };
 }
 
 export function appsSdkServerOptions() {
-  return {
-    capabilities: {
-      tools: TOOLS_CAPABILITY,
-      resources: RESOURCES_CAPABILITY,
-    },
-    instructions: INSTRUCTIONS_APPS_SDK,
-  };
+  return { ...stdioServerOptions(), instructions: INSTRUCTIONS_APPS_SDK };
 }
 
-export function decorateCacheableResult(
-  result,
-  {
-    ttlMs = TOOLS_LIST_TTL_MS,
-    cacheScope = "public",
-    implementation = IMPLEMENTATION_STDIO,
-    negotiatedVersion = PROTOCOL_VERSION,
-  } = {},
-) {
-  const base = result && typeof result === "object" ? result : {};
-  return {
-    ...base,
-    resultType: base.resultType ?? "complete",
-    ttlMs: Number.isFinite(base.ttlMs) ? base.ttlMs : ttlMs,
-    cacheScope: base.cacheScope ?? cacheScope,
-    _meta: {
-      ...protocolMeta({}, implementation, negotiatedVersion),
-      ...(base._meta && typeof base._meta === "object" ? base._meta : {}),
-    },
+// Shared across HTTP connections so opening a new POST cannot reset the limit.
+export function invocationLimit(capacity, perSecond, clock = () => performance.now()) {
+  let tokens = capacity;
+  let then = clock();
+  return () => {
+    const now = clock();
+    tokens = Math.min(capacity, tokens + Math.max(0, now - then) * perSecond / 1000);
+    then = now;
+    if (tokens < 1) return false;
+    tokens -= 1;
+    return true;
   };
 }
+const acceptInvocation = invocationLimit(120, 20);
 
-export function buildDiscoverResult({
-  implementation = IMPLEMENTATION_STDIO,
-  capabilities,
-  instructions,
+const acceptCompletion = invocationLimit(60, 10);
+
+export function installModernProtocol(server, {
+  implementation = IMPLEMENTATION_STDIO, interactiveTools = [], interactivePrompts = [], indexes,
 } = {}) {
-  return decorateCacheableResult(
-    {
-      resultType: "complete",
-      supportedVersions: [...SUPPORTED_PROTOCOL_VERSIONS],
-      capabilities: capabilities ?? { tools: TOOLS_CAPABILITY },
-      instructions,
-      _meta: protocolMeta({}, implementation),
-    },
-    { ttlMs: 3_600_000, cacheScope: "public", implementation },
-  );
-}
-
-const DiscoverRequestSchema = z.object({
-  method: z.literal("server/discover"),
-  params: z
-    .object({
-      _meta: z.record(z.string(), z.unknown()).optional(),
-    })
-    .passthrough()
-    .optional(),
-});
-
-/**
- * Dual-era install: keep SDK initialize for 2025-11-25 hosts, and add
- * 2026-07-28 `server/discover`, per-request protocolVersion negotiation
- * (`-32022`), `resultType: "complete"`, cache hints on list endpoints,
- * and SEP-2164 `-32602` (`data.uri`) on missing resources.
- */
-export function installModernProtocol(mcpServer, options = {}) {
-  const proto = mcpServer.server;
-  const implementation = options.implementation ?? IMPLEMENTATION_STDIO;
-  const declaredCapabilities = options.capabilities ?? { tools: TOOLS_CAPABILITY };
-
-  // Keep initialize capabilities identical to server/discover (no unsolicited
-  // listChanged notifications during lazy schema hydration).
-  mcpServer.sendToolListChanged = () => {};
-  mcpServer.sendResourceListChanged = () => {};
-  if (proto._capabilities && typeof proto._capabilities === "object") {
-    if (proto._capabilities.tools && !declaredCapabilities.tools?.listChanged) {
-      delete proto._capabilities.tools.listChanged;
+  registerReview(server, acceptCompletion, requestStates);
+  const activeProgress = new Set();
+  server.server.use("prompts/get", (request, ctx, next) => {
+    if ((ctx.mcpReq.requestState() !== undefined || ctx.mcpReq.inputResponses !== undefined) &&
+        ![REVIEW_PROMPT, ...interactivePrompts].includes(request.params?.name)) {
+      throw new ProtocolError(ProtocolErrorCode.InvalidParams, "No multi-round request is pending");
     }
-    if (
-      proto._capabilities.resources &&
-      !declaredCapabilities.resources?.listChanged
-    ) {
-      delete proto._capabilities.resources.listChanged;
-    }
-  }
-
-  proto.setRequestHandler(DiscoverRequestSchema, async () =>
-    buildDiscoverResult(options),
-  );
-
-  // Dual-era initialize echo: when a host requests the 2026-07-28 era in the
-  // handshake, the SDK would downgrade the response to its own latest
-  // (2025-11-25) because 1.30 predates that era. This server implements the
-  // 2026 surface (server/discover, resultType, per-request _meta), so the
-  // requested version is echoed instead — a strict 2026-era host otherwise
-  // closes the connection right after the handshake (observed on Claude
-  // Desktop Cowork pools). Clients on 2025-11-25 are unaffected: the SDK
-  // already echoes their requested version.
-  const originalInitialize = proto._requestHandlers?.get?.("initialize");
-  if (typeof originalInitialize === "function") {
-    proto.setRequestHandler(InitializeRequestSchema, async (request, extra) => {
-      const result = await originalInitialize(request, extra);
-      if (
-        request.params?.protocolVersion === PROTOCOL_VERSION &&
-        result.protocolVersion !== PROTOCOL_VERSION
-      ) {
-        result.protocolVersion = PROTOCOL_VERSION;
-      }
-      return result;
-    });
-  }
-
-  const originalList = proto._requestHandlers?.get?.("tools/list");
-  if (typeof originalList === "function") {
-    proto._requestHandlers.set("tools/list", async (request, extra) => {
-      const negotiatedVersion = assertSupportedRequestProtocolVersion(request);
-      const listed = await originalList(request, extra);
-      return decorateCacheableResult(listed, {
-        implementation,
-        negotiatedVersion,
-      });
-    });
-  }
-
-  const originalCall = proto._requestHandlers?.get?.("tools/call");
-  if (typeof originalCall === "function") {
-    proto._requestHandlers.set("tools/call", async (request, extra) => {
-      const negotiatedVersion = assertSupportedRequestProtocolVersion(request);
-      const result = await originalCall(request, extra);
+    return next(request, ctx);
+  });
+  server.server.use("tools/call", async (request, ctx, next) => {
+    const version = server.server.getNegotiatedProtocolVersion() ?? LEGACY_PROTOCOL_VERSION;
+    if (!acceptInvocation()) {
       return finalizeCallToolResult(
-        result,
-        {},
-        implementation,
-        negotiatedVersion,
+        executionErrorResult("Tool rate limit reached. Retry later."), {}, implementation, version,
       );
-    });
-  }
-
-  const originalResources = proto._requestHandlers?.get?.("resources/list");
-  if (typeof originalResources === "function") {
-    proto._requestHandlers.set("resources/list", async (request, extra) => {
-      const negotiatedVersion = assertSupportedRequestProtocolVersion(request);
-      const listed = await originalResources(request, extra);
-      return decorateCacheableResult(listed, {
-        implementation,
-        negotiatedVersion,
-      });
-    });
-  }
-
-  const originalResourceTemplates = proto._requestHandlers?.get?.(
-    "resources/templates/list",
-  );
-  if (typeof originalResourceTemplates === "function") {
-    proto._requestHandlers.set(
-      "resources/templates/list",
-      async (request, extra) => {
-        const negotiatedVersion = assertSupportedRequestProtocolVersion(request);
-        const listed = await originalResourceTemplates(request, extra);
-        return decorateCacheableResult(listed, {
-          implementation,
-          negotiatedVersion,
-        });
-      },
-    );
-  }
-
-  const originalReadResource = proto._requestHandlers?.get?.("resources/read");
-  if (typeof originalReadResource === "function") {
-    proto._requestHandlers.set("resources/read", async (request, extra) => {
-      const negotiatedVersion = assertSupportedRequestProtocolVersion(request);
-      const requestedUri = request?.params?.uri;
-      try {
-        const readResult = await originalReadResource(request, extra);
-        const base =
-          readResult && typeof readResult === "object" ? readResult : {};
-        return {
-          ...base,
-          resultType: base.resultType ?? "complete",
-          _meta: {
-            ...protocolMeta({}, implementation, negotiatedVersion),
-            ...(base._meta && typeof base._meta === "object" ? base._meta : {}),
-          },
-        };
-      } catch (error) {
-        if (error instanceof McpError) {
-          if (error.code === ErrorCode.InvalidParams) {
-            throw new McpError(ErrorCode.InvalidParams, error.message, {
-              uri: requestedUri,
-              ...(error.data && typeof error.data === "object"
-                ? error.data
-                : {}),
-            });
-          }
-          throw error;
-        }
-        throw new McpError(
-          ErrorCode.InvalidParams,
-          `Resource ${requestedUri ?? ""} not found`,
-          { uri: requestedUri },
-        );
+    }
+    const input = version === PROTOCOL_VERSION
+      ? await toolInput(request, ctx, requestStates, interactiveTools, implementation === IMPLEMENTATION_APPS_SDK)
+      : { request };
+    if (input.pending) return input.pending;
+    if (input.declined) return finalizeCallToolResult(executionErrorResult(input.declined), {}, implementation, version);
+    const progress = toolProgress(ctx.mcpReq, activeProgress);
+    try {
+      await progress?.(1, "Preparing tool request");
+      ctx.mcpReq.signal.throwIfAborted();
+      const result = await withRequestSignal(ctx.mcpReq.signal, () => next(input.request, ctx), progress);
+      ctx.mcpReq.signal.throwIfAborted();
+      if (!["input_required", "task"].includes(result?.resultType)) {
+        await progress?.(3, "Preparing tool response");
       }
-    });
-  }
+      const output = finalizeCallToolResult(result, {}, implementation, version);
+      return indexes && request.params.name === "leio_code_context" ? indexes.link(output) : output;
+    } finally {
+      if (progress) activeProgress.delete(ctx.mcpReq._meta.progressToken);
+    }
+  });
 }
 
-/**
- * Gate tools/list and tools/call behind an async `prepare` step so the
- * transport connects (and probes are answered) before any slow startup work
- * runs, while no list or call response races ahead of that work.
- *
- * `prepare` must leave the registered tool set in a consistent state; the
- * tools themselves must already be registered synchronously (the SDK installs
- * its handlers and capabilities at first registration and refuses capability
- * changes once connected).
- *
- * A `prepare` failure is remembered and rethrown to every gated call; pass a
- * prepare step that swallows expected failures (e.g. an unavailable kind
- * catalog degrading to permissive schemas) so tools still serve.
- */
-export function installLazyToolAccess(mcpServer, prepare) {
-  const proto = mcpServer.server;
-  const handlers = proto._requestHandlers;
-  if (!(handlers instanceof Map)) {
-    throw new Error(
-      "installLazyToolAccess requires the SDK Protocol _requestHandlers map",
-    );
-  }
-
-  const baseList = handlers.get("tools/list");
-  const baseCall = handlers.get("tools/call");
-  if (typeof baseList !== "function" || typeof baseCall !== "function") {
-    throw new Error(
-      "installLazyToolAccess requires tools to be registered before connecting",
-    );
-  }
-
-  let readyPromise = null;
-  function ensureReady() {
-    if (!readyPromise) {
-      readyPromise = Promise.resolve()
-        .then(prepare)
-        .catch((error) => {
-          readyPromise = null;
-          throw error;
-        });
-    }
-    return readyPromise;
-  }
-
-  handlers.set("tools/list", async (request, extra) => {
-    await ensureReady();
-    return baseList(request, extra);
-  });
-  handlers.set("tools/call", async (request, extra) => {
-    await ensureReady();
-    return baseCall(request, extra);
-  });
+// Discovery never waits for a CLI process. Concurrent list/call requests share
+// a single catalog hydration and a failed attempt can be retried.
+export function installLazyToolAccess(server, prepare) {
+  let ready;
+  const gate = async (request, ctx, next) => {
+    ready ??= Promise.resolve().then(prepare).catch(error => {
+      ready = undefined;
+      throw error;
+    });
+    await ready;
+    ctx.mcpReq.signal.throwIfAborted();
+    return next(request, ctx);
+  };
+  server.server.use("tools/list", gate);
+  server.server.use("tools/call", gate);
 }

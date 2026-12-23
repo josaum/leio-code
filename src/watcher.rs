@@ -291,6 +291,10 @@ fn debounce_loop(
 /// each (best-effort) so the macOS `/var` vs `/private/var` discrepancy
 /// can't smuggle a `.leio-code/` write past the filter.
 fn first_interesting_path(root: &Path, event: &Event) -> Option<PathBuf> {
+    // A dropped batch can carry just the rescan flag and no paths.
+    if event.need_rescan() {
+        return Some(root.to_owned());
+    }
     // Skip pure-metadata access events; they're noisy and never indicate a
     // tree change. Modify/Create/Remove are the ones we care about.
     if matches!(event.kind, EventKind::Access(_)) {
@@ -298,6 +302,17 @@ fn first_interesting_path(root: &Path, event: &Event) -> Option<PathBuf> {
     }
     for raw in &event.paths {
         let canonical = raw.canonicalize().unwrap_or_else(|_| raw.clone());
+        // FSEvents can replay the creation of the watched directory at
+        // subscription, or include its metadata alongside a cache write.
+        // Keep looking for an actual child change in the same batch.
+        if canonical == root
+            && matches!(
+                event.kind,
+                EventKind::Create(_) | EventKind::Modify(notify::event::ModifyKind::Metadata(_))
+            )
+        {
+            continue;
+        }
         if is_ignored(root, &canonical) {
             continue;
         }
@@ -309,6 +324,26 @@ fn first_interesting_path(root: &Path, event: &Event) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_notifications_preserve_real_children_and_rescans() {
+        use notify::event::{CreateKind, Flag, MetadataKind, ModifyKind};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let created = Event::new(EventKind::Create(CreateKind::Folder)).add_path(root.clone());
+        assert_eq!(first_interesting_path(&root, &created), None);
+        let metadata = Event::new(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)))
+            .add_path(root.clone())
+            .add_path(root.join(".leio-code/exports/code-encoder-v1/model.bin"));
+        assert_eq!(first_interesting_path(&root, &metadata), None);
+        let src = root.join("src/lib.rs");
+        assert_eq!(
+            first_interesting_path(&root, &metadata.add_path(src.clone())),
+            Some(src)
+        );
+        let rescan = Event::new(EventKind::Other).set_flag(Flag::Rescan);
+        assert_eq!(first_interesting_path(&root, &rescan), Some(root));
+    }
 
     #[test]
     fn ignore_filter_catches_dot_leio_code() {

@@ -9,6 +9,7 @@ RUN apt-get update \
 WORKDIR /src/leio-code
 
 COPY Cargo.toml Cargo.lock ./
+COPY build.rs ./
 COPY src ./src
 COPY vendor ./vendor
 # Workspace member: cargo refuses to load the manifest without it, even though
@@ -34,6 +35,7 @@ RUN apt-get update \
 
 COPY --from=leio-code-builder /src/leio-code/target/release/leio-code /usr/local/bin/leio-code
 COPY mcp ./mcp
+RUN npm ci --prefix mcp --omit=dev --ignore-scripts --no-audit --no-fund
 
 WORKDIR /opt/leio-code/apps-sdk
 
@@ -45,6 +47,7 @@ COPY apps-sdk/tenant-scope.mjs ./tenant-scope.mjs
 COPY apps-sdk/repo-url.js ./repo-url.js
 COPY apps-sdk/output-schemas.js ./output-schemas.js
 COPY apps-sdk/tool-annotations.js ./tool-annotations.js
+COPY apps-sdk/tool-name-map.js apps-sdk/graph-result.js ./
 COPY apps-sdk/validate-repo-url.mjs ./validate-repo-url.mjs
 COPY apps-sdk/server.js ./server.js
 COPY apps-sdk/auth-summary.mjs ./auth-summary.mjs

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::graph_query::{GraphDirection, query_call_graph, query_symbols_in};
+use crate::lattice::LatticeArtifact;
 use crate::local_nodes::{self, NodeHit};
 use crate::model::{EvidenceItem, QueryEnvelope, RepoIndex};
 use crate::query::{find_symbols, qualified_symbol_key};
@@ -188,7 +189,14 @@ pub fn pin_iri(repo_root: &Path, iri: &str) -> Result<QueryEnvelope> {
     clear_results(&mut session);
     session.last_action = "goto".to_string();
     save_session(repo_root, &session)?;
-    Ok(session_envelope(&session, Vec::new(), started, repo_root))
+    let lattice = crate::lattice::try_load_lattice(repo_root).ok().flatten();
+    Ok(session_envelope(
+        &session,
+        Vec::new(),
+        started,
+        repo_root,
+        lattice.as_ref(),
+    ))
 }
 
 /// Write the session atomically enough for a single-writer CLI.
@@ -439,6 +447,17 @@ pub fn run_nav_page(
         }
     }
     validate_continuation(&session, index, repo_root, action, needle, limit, offset)?;
+    let artifact = match action {
+        NavAction::Parent | NavAction::Child | NavAction::Peer | NavAction::Align => {
+            Ok(Some(crate::lattice::ensure_lattice(index, repo_root)?))
+        }
+        _ => crate::lattice::read_lattice(&crate::lattice::lattice_path(repo_root)),
+    };
+    let loaded = artifact.as_ref().map(Option::as_ref);
+    let lattice = loaded
+        .ok()
+        .flatten()
+        .filter(|row| row.has_supported_schema());
     let original_current = session.current.clone();
     let mut warnings = Vec::new();
     let mut complete_results = true;
@@ -484,10 +503,10 @@ pub fn run_nav_page(
                     .entities
                     .iter()
                     .find_map(|row| row.get("section").and_then(serde_json::Value::as_str))
-                    && let Ok(Some(lattice)) = crate::lattice::try_load_lattice(repo_root)
-                    && let Some(heading) = crate::lattice::heading_for(&lattice, section)
+                    && let Some(lattice) = lattice
+                    && let Some(heading) = crate::lattice::heading_for(lattice, section)
                 {
-                    sit_on_heading(&mut session, &lattice, heading);
+                    sit_on_heading(&mut session, lattice, heading);
                 }
                 if let Some(iri) = envelope
                     .entities
@@ -500,7 +519,7 @@ pub fn run_nav_page(
             clear_results(&mut session);
             session.last_action = "explain".to_string();
             save_session(repo_root, &session)?;
-            attach_readiness(&mut envelope, index, repo_root);
+            attach_readiness(&mut envelope, index, repo_root, loaded);
             return Ok(envelope);
         }
         NavAction::Goto => {
@@ -509,33 +528,16 @@ pub fn run_nav_page(
                 session.current_iri = Some(needle.to_string());
                 clear_results(&mut session);
             } else if let Some(anchor) = needle.strip_prefix("definition:") {
-                let (path, line) = anchor
-                    .rsplit_once('#')
-                    .context("definition anchor requires path#line")?;
-                let line: u64 = line
-                    .parse()
-                    .context("definition anchor requires a positive line")?;
-                let inventory = query_symbols_in(index, repo_root, path)?;
-                let matches: Vec<_> = inventory
-                    .entities
-                    .iter()
-                    .filter(|e| e["line"].as_u64() == Some(line))
-                    .filter_map(node_from_graph_entity)
-                    .collect();
-                anyhow::ensure!(
-                    matches.len() == 1,
-                    "definition anchor is stale or ambiguous; inspect symbols-in {path}"
-                );
-                let chosen = matches[0].clone();
+                let chosen = resolve_definition_anchor(index, repo_root, anchor)?;
                 session.last_results = vec![chosen.clone()];
                 if offset == 0 {
-                    attach_concept(&mut session, repo_root, &chosen);
+                    attach_concept(&mut session, lattice, &chosen);
                     push_current(&mut session, chosen);
                 }
             } else if let Some(file) = exact_indexed_file(index, repo_root, needle)? {
                 session.last_results = vec![file.clone()];
                 if offset == 0 {
-                    attach_concept(&mut session, repo_root, &file);
+                    attach_concept(&mut session, lattice, &file);
                     push_current(&mut session, file);
                 }
             } else if needle.starts_with("urn:") {
@@ -547,24 +549,24 @@ pub fn run_nav_page(
                 let chosen = hydrate_graph_source_line(index, repo_root, chosen)?;
                 session.last_results = vec![chosen.clone()];
                 if offset == 0 {
-                    attach_concept(&mut session, repo_root, &chosen);
+                    attach_concept(&mut session, lattice, &chosen);
                     push_current(&mut session, chosen);
                 }
-            } else if let Ok(Some(lattice)) = crate::lattice::try_load_lattice(repo_root)
-                && let Some(concept) = crate::lattice::concept_for(&lattice, needle)
+            } else if let Some(concept) =
+                lattice.and_then(|row| crate::lattice::concept_for(row, needle))
                 && (concept.id == needle || concept.label.eq_ignore_ascii_case(needle))
             {
                 let node = node_from_concept(concept.clone());
                 session.last_results = vec![node.clone()];
                 if offset == 0 {
-                    attach_concept(&mut session, repo_root, &node);
+                    attach_concept(&mut session, lattice, &node);
                     push_current(&mut session, node);
                 }
-            } else if let Ok(Some(lattice)) = crate::lattice::try_load_lattice(repo_root)
-                && looks_like_heading(needle)
-                && let Some(heading) = crate::lattice::heading_for(&lattice, needle)
+            } else if looks_like_heading(needle)
+                && let Some(lattice) = lattice
+                && let Some(heading) = crate::lattice::heading_for(lattice, needle)
             {
-                sit_on_heading(&mut session, &lattice, heading);
+                sit_on_heading(&mut session, lattice, heading);
             } else {
                 let index_hits = nodes_from_find(index, needle, usize::MAX);
                 // Index hits precede Arrow. Fetch enough Arrow rows to survive
@@ -580,10 +582,10 @@ pub fn run_nav_page(
                     usize::MAX,
                 );
                 if session.last_results.is_empty() {
-                    if let Ok(Some(lattice)) = crate::lattice::try_load_lattice(repo_root)
-                        && let Some(heading) = crate::lattice::heading_for(&lattice, needle)
+                    if let Some(lattice) = lattice
+                        && let Some(heading) = crate::lattice::heading_for(lattice, needle)
                     {
-                        sit_on_heading(&mut session, &lattice, heading);
+                        sit_on_heading(&mut session, lattice, heading);
                     } else {
                         warnings.push(format!(
                             "no index, Arrow, lattice, or heading matches for `{needle}`"
@@ -592,7 +594,7 @@ pub fn run_nav_page(
                 } else if offset == 0
                     && let Some(first) = session.last_results.first().cloned()
                 {
-                    attach_concept(&mut session, repo_root, &first);
+                    attach_concept(&mut session, lattice, &first);
                     push_current(&mut session, first);
                 }
             }
@@ -607,7 +609,7 @@ pub fn run_nav_page(
             };
             push_current(&mut session, chosen);
             if let Some(current) = session.current.clone() {
-                attach_concept(&mut session, repo_root, &current);
+                attach_concept(&mut session, lattice, &current);
             }
             clear_results(&mut session);
         }
@@ -631,11 +633,11 @@ pub fn run_nav_page(
         NavAction::Related => {
             let current = require_current(&session)?;
             let mut related = Vec::new();
-            if let Ok(Some(lattice)) = crate::lattice::try_load_lattice(repo_root) {
+            if let Some(lattice) = lattice {
                 // Related merges overlapping categories. Collect their finite
                 // stored sets before paging so adding a later page cannot reorder
                 // an earlier group or hide rows removed by deduplication.
-                if let Some(section_id) = resolve_section(&session, &lattice, &current) {
+                if let Some(section_id) = resolve_section(&session, lattice, &current) {
                     session.current_section = Some(section_id.clone());
                     for direction in [
                         crate::lattice::LatticeWalk::Parent,
@@ -644,7 +646,7 @@ pub fn run_nav_page(
                     ] {
                         related.extend(
                             crate::lattice::heading_walk(
-                                &lattice,
+                                lattice,
                                 &section_id,
                                 direction,
                                 lattice.heading_objects.len(),
@@ -670,7 +672,7 @@ pub fn run_nav_page(
                 }
                 if let Some(concept_id) = session.current_concept.clone() {
                     related.extend(
-                        crate::lattice::family_peers(&lattice, &concept_id, lattice.concepts.len())
+                        crate::lattice::family_peers(lattice, &concept_id, lattice.concepts.len())
                             .into_iter()
                             .map(node_from_concept),
                     );
@@ -712,15 +714,15 @@ pub fn run_nav_page(
             }
         }
         NavAction::Parent | NavAction::Child | NavAction::Peer => {
-            let lattice = crate::lattice::ensure_lattice(index, repo_root)?;
-            let concept_id = resolve_concept(&session, &lattice)?;
+            let lattice = lattice.context("nav lattice walk requires a supported lattice")?;
+            let concept_id = resolve_concept(&session, lattice)?;
             session.current_concept = Some(concept_id.clone());
             let direction = match action {
                 NavAction::Parent => crate::lattice::LatticeWalk::Parent,
                 NavAction::Child => crate::lattice::LatticeWalk::Child,
                 _ => crate::lattice::LatticeWalk::Peer,
             };
-            let results = crate::lattice::walk(&lattice, &concept_id, direction, scan_limit);
+            let results = crate::lattice::walk(lattice, &concept_id, direction, scan_limit);
             complete_results = results.len() < scan_limit;
             session.last_results = results.into_iter().map(node_from_concept).collect();
             if session.last_results.is_empty() {
@@ -731,22 +733,23 @@ pub fn run_nav_page(
             }
         }
         NavAction::Align => {
-            let lattice = crate::lattice::ensure_lattice(index, repo_root)?;
+            let lattice = lattice.context("nav align requires a supported lattice")?;
             for functor in [&lattice.functor, &lattice.heading_functor] {
                 warnings.push(format!(
                     "functor {} coherence={:.3} ({}/{})",
                     functor.name, functor.coherence, functor.preserved, functor.total
                 ));
             }
-            if let Ok(concept_id) = resolve_concept(&session, &lattice) {
+            if let Ok(concept_id) = resolve_concept(&session, lattice) {
                 session.current_concept = Some(concept_id.clone());
-                let results = crate::lattice::family_peers(&lattice, &concept_id, scan_limit);
+                let results = crate::lattice::family_peers(lattice, &concept_id, scan_limit);
                 complete_results = results.len() < scan_limit;
                 session.last_results = results.into_iter().map(node_from_concept).collect();
             } else {
                 session.last_results = lattice
                     .concepts
-                    .into_iter()
+                    .iter()
+                    .cloned()
                     .map(node_from_concept)
                     .collect();
             }
@@ -773,7 +776,7 @@ pub fn run_nav_page(
                 }
                 next
             };
-            attach_concept(&mut session, repo_root, &next);
+            attach_concept(&mut session, lattice, &next);
             session.current = Some(next);
             clear_results(&mut session);
         }
@@ -840,8 +843,8 @@ pub fn run_nav_page(
     update_navigation_mode(&mut session, action);
     session.last_action = action.as_str().to_string();
     save_session(repo_root, &session)?;
-    let mut envelope = session_envelope(&session, warnings, started, repo_root);
-    attach_readiness(&mut envelope, index, repo_root);
+    let mut envelope = session_envelope(&session, warnings, started, repo_root, lattice);
+    attach_readiness(&mut envelope, index, repo_root, loaded);
     if let (Some(source), Some(current)) = (
         source,
         envelope
@@ -930,6 +933,73 @@ fn navigation_artifacts(repo_root: &Path) -> serde_json::Value {
         "search_sidecar": stamp(&crate::export::default_search_sidecar_path(&crate::export::default_arrow_nodes_output_dir(repo_root)))})
 }
 
+fn resolve_definition_anchor(index: &RepoIndex, root: &Path, anchor: &str) -> Result<NavNode> {
+    // Match the indexed path first: both filenames and declaration names can contain '#'.
+    let (path, location) = index
+        .files
+        .iter()
+        .filter_map(|file| {
+            let location = anchor.strip_prefix(&file.path)?.strip_prefix('#')?;
+            Some((file.path.as_str(), location))
+        })
+        .max_by_key(|(path, _)| path.len())
+        .or_else(|| anchor.rsplit_once('#'))
+        .context("definition anchor requires path#line")?;
+    let (line, name) = location
+        .split_once(':')
+        .map_or((location, None), |(n, s)| (n, Some(s)));
+    let line: usize = line
+        .parse()
+        .context("definition anchor requires a positive line")?;
+    anyhow::ensure!(line > 0, "definition anchor requires a positive line");
+    let inventory = query_symbols_in(index, root, path)?;
+    let resolved_path = inventory
+        .entities
+        .first()
+        .and_then(|row| row.pointer("/resolved_file/path"))
+        .and_then(serde_json::Value::as_str)
+        .context("definition file is missing or ambiguous")?;
+    let file = index
+        .files
+        .iter()
+        .find(|file| file.path == resolved_path)
+        .context("definition file is not indexed")?;
+    let mut indexed = file.symbols.iter().filter(|symbol| {
+        symbol.line == line
+            && name.is_none_or(|n| symbol.name == n || symbol.qual_name.as_deref() == Some(n))
+    });
+    let first = indexed.next();
+    let ambiguous =
+        || anyhow::anyhow!("definition anchor is stale or ambiguous; inspect symbols-in {path}");
+    if indexed.next().is_some() {
+        return Err(ambiguous());
+    }
+    let graph_name = name.or_else(|| first.map(|s| s.name.as_str()));
+    let mut graph = inventory
+        .entities
+        .iter()
+        .filter(|row| {
+            row["line"].as_u64() == Some(line as u64)
+                && graph_name.is_none_or(|n| row["name"] == n || row["qual_name"] == n)
+        })
+        .filter_map(node_from_graph_entity);
+    if let Some(node) = graph.next() {
+        anyhow::ensure!(graph.next().is_none(), "{}", ambiguous());
+        return Ok(node);
+    }
+    // Some languages have index-only declarations (e.g. CSS selectors). The
+    // source window rechecks those with the index parser, exactly as name lookup does.
+    let symbol = first.ok_or_else(ambiguous)?;
+    Ok(NavNode {
+        path: file.path.clone(),
+        symbol: symbol.qual_name.as_ref().unwrap_or(&symbol.name).clone(),
+        kind: symbol.kind.as_str().to_owned(),
+        line: Some(u32::try_from(line)?),
+        graph_symbol: None,
+        section: None,
+    })
+}
+
 fn exact_indexed_file(
     index: &RepoIndex,
     repo_root: &Path,
@@ -1000,8 +1070,13 @@ fn exact_indexed_file(
     Ok(None)
 }
 
-fn attach_readiness(envelope: &mut QueryEnvelope, index: &RepoIndex, repo_root: &Path) {
-    let readiness = crate::lattice::lattice_readiness(index, repo_root);
+fn attach_readiness(
+    envelope: &mut QueryEnvelope,
+    index: &RepoIndex,
+    repo_root: &Path,
+    loaded: Result<Option<&LatticeArtifact>, &anyhow::Error>,
+) {
+    let readiness = crate::lattice::lattice_readiness_for(index, repo_root, loaded);
     if let Some(state @ ("stale" | "unverified" | "invalid")) = readiness["state"].as_str() {
         let reason = readiness["reason"]
             .as_str()
@@ -1213,7 +1288,7 @@ fn resolve_concept(
     anyhow::bail!("nav lattice walk needs a current concept (goto a file or concept first)")
 }
 
-fn attach_concept(session: &mut NavSession, repo_root: &Path, node: &NavNode) {
+fn attach_concept(session: &mut NavSession, lattice: Option<&LatticeArtifact>, node: &NavNode) {
     session.current_concept = None;
     session.current_section = None;
     session.current_iri = None;
@@ -1221,12 +1296,12 @@ fn attach_concept(session: &mut NavSession, repo_root: &Path, node: &NavNode) {
         session.current_concept = Some(node.symbol.clone());
         return;
     }
-    if let Ok(Some(lattice)) = crate::lattice::try_load_lattice(repo_root) {
+    if let Some(lattice) = lattice {
         if node.kind == "wiki_section"
             && let Some(heading) = node
                 .section
                 .as_deref()
-                .and_then(|id| crate::lattice::heading_for(&lattice, id))
+                .and_then(|id| crate::lattice::heading_for(lattice, id))
                 .or_else(|| {
                     lattice.heading_objects.iter().find(|heading| {
                         heading.path == node.path && heading.heading_path == node.symbol
@@ -1239,7 +1314,7 @@ fn attach_concept(session: &mut NavSession, repo_root: &Path, node: &NavNode) {
             }
             return;
         }
-        if let Some(concept) = crate::lattice::concept_for(&lattice, &node.path) {
+        if let Some(concept) = crate::lattice::concept_for(lattice, &node.path) {
             session.current_concept = Some(concept.id.clone());
         }
     }
@@ -1476,9 +1551,9 @@ fn session_envelope(
     warnings: Vec<String>,
     started: Instant,
     repo_root: &Path,
+    lattice: Option<&LatticeArtifact>,
 ) -> QueryEnvelope {
     let current = session.current.clone();
-    let lattice = crate::lattice::try_load_lattice(repo_root).ok().flatten();
     let pin = session
         .current_iri
         .as_deref()
@@ -1509,7 +1584,7 @@ fn session_envelope(
             "role": "current",
             "path": if node.kind == "fca_concept" { None } else { Some(&node.path) },
             "line": node.line,
-            "concept_details": concept_details(lattice.as_ref(), node, session.current_concept.as_deref()),
+            "concept_details": concept_details(lattice, node, session.current_concept.as_deref()),
             "symbol": node.symbol,
             "kind": node.kind,
             "graph_symbol": node.graph_symbol,
@@ -1530,7 +1605,7 @@ fn session_envelope(
             "index": rank,
             "path": if node.kind == "fca_concept" { None } else { Some(&node.path) },
             "line": node.line,
-            "concept_details": concept_details(lattice.as_ref(), node, None),
+            "concept_details": concept_details(lattice, node, None),
             "symbol": node.symbol,
             "kind": node.kind,
             "graph_symbol": node.graph_symbol,
@@ -1593,6 +1668,30 @@ mod tests {
         }
         crate::indexer::load_or_build_index(root, &crate::indexer::default_index_path(root))
             .expect("index fixture")
+    }
+
+    #[test]
+    fn named_anchors_resolve_same_line_declarations_and_index_only_selectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = indexed_fixture(
+            dir.path(),
+            &[
+                ("ui.js", "export const left = 1, right = 2;"),
+                ("theme#1.css", ".first {}#second {}"),
+            ],
+        );
+        assert!(resolve_definition_anchor(&index, dir.path(), "ui.js#1").is_err());
+        for (anchor, name) in [
+            ("ui.js#1:right", "right"),
+            ("theme#1.css#1:#second", "#second"),
+        ] {
+            let node = resolve_definition_anchor(&index, dir.path(), anchor).unwrap();
+            assert_eq!(node.symbol, name);
+            assert_eq!(
+                source_window(&index, dir.path(), &node)["definition_line"],
+                1
+            );
+        }
     }
 
     #[test]
@@ -1790,9 +1889,14 @@ mod tests {
             .join("different-root")
             .to_string_lossy()
             .into_owned();
-        let mut envelope =
-            session_envelope(&NavSession::default(), vec![], Instant::now(), dir.path());
-        attach_readiness(&mut envelope, &wrong_index, dir.path());
+        let mut envelope = session_envelope(
+            &NavSession::default(),
+            vec![],
+            Instant::now(),
+            dir.path(),
+            None,
+        );
+        attach_readiness(&mut envelope, &wrong_index, dir.path(), Ok(None));
         assert_eq!(
             envelope.meta.as_ref().unwrap()["lattice"]["state"],
             "invalid"
@@ -1993,7 +2097,8 @@ mod tests {
             last_results: vec![node],
             ..NavSession::default()
         };
-        let envelope = session_envelope(&session, vec![], Instant::now(), dir.path());
+        let envelope =
+            session_envelope(&session, vec![], Instant::now(), dir.path(), Some(&lattice));
         for entity in &envelope.entities {
             assert!(entity["path"].is_null());
             let details = &entity["concept_details"];
@@ -2640,7 +2745,7 @@ mod tests {
             current_concept: Some("c1".to_string()),
             ..NavSession::default()
         };
-        let envelope = session_envelope(&session, Vec::new(), Instant::now(), Path::new("."));
+        let envelope = session_envelope(&session, Vec::new(), Instant::now(), Path::new("."), None);
         assert_eq!(
             envelope.entities[0]["iri"].as_str().unwrap(),
             "http://example.org/kb#Alpha"

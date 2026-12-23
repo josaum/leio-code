@@ -104,3 +104,5 @@ jobs:
         run: env -u CARGO_HOME LEIO_CODE_BIN="$PWD/target/debug/leio-code" npm test --prefix mcp
       - name: Test Apps SDK
         run: LEIO_CODE_BIN="$PWD/target/debug/leio-code" npm test --prefix apps-sdk
+      - name: Check the MCP 2026-07-28 server requirements
+        run: LEIO_CODE_BIN="$PWD/target/debug/leio-code" npm run conformance --prefix apps-sdk

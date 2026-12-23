@@ -1,0 +1,25 @@
+[package]
+name = "fast-code-parsers"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Reusable Tree-sitter grammars, syntax walks and declaration byte ranges"
+repository = "https://github.com/josaum/leio-code"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+tree-sitter = "0.25"
+tree-sitter-sounio = { path = "../tree-sitter-sounio", version = "0.1.0" }
+tree-sitter-c-sharp = "0.23.5"
+tree-sitter-c = "0.24.2"
+tree-sitter-cpp = "0.23.4"
+tree-sitter-go = "0.25"
+tree-sitter-bash = "0.25"
+tree-sitter-java = "0.23.5"
+tree-sitter-html = "0.23.2"
+tree-sitter-css = "0.25"
+tree-sitter-swift = "0.7.3"
+tree-sitter-javascript = "0.23"
+tree-sitter-python = "0.23"
+tree-sitter-rust = "0.23"
+tree-sitter-typescript = "0.23"

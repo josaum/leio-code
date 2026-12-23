@@ -1,6 +1,20 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+/** Present coverage captured by the same invocation that ranked the files. */
+export function describeIndexCoverage(coverage, matches = true, now = Date.now()) {
+  const timestamp = Date.parse(coverage.indexed_at);
+  return {
+    ...coverage,
+    state: matches ? 'available' : 'repository_mismatch',
+    age_seconds: Number.isFinite(timestamp) ? Math.max(0, Math.floor((now - timestamp) / 1000)) : null,
+    source_freshness: 'not_checked', excluded_files: null,
+    limitations: ['Indexed languages describe observed files, not all supported languages.',
+      'Excluded files and call-edge completeness are not measured by this snapshot.',
+      ...(!matches ? ['This index belongs to a different repository; do not rely on its results.'] : [])],
+  };
+}
+
 /** Snapshot only recorded coverage; index age never proves source freshness. */
 export function indexDiagnostics(repoRoot, indexPath, now = Date.now()) {
   const artifact = indexPath || path.join(repoRoot, '.leio-code/index.json');
@@ -11,18 +25,12 @@ export function indexDiagnostics(repoRoot, indexPath, now = Date.now()) {
     const matches = canonical(index.root) === canonical(repoRoot);
     const languages = {};
     for (const file of index.files) languages[file.language || 'unknown'] = (languages[file.language || 'unknown'] || 0) + 1;
-    const timestamp = Date.parse(index.indexed_at);
-    return {
-      state: matches ? 'available' : 'repository_mismatch', path: artifact,
+    return describeIndexCoverage({
+      path: artifact,
       repository: index.root, schema_version: index.version,
       indexed_at: index.indexed_at ?? null,
-      age_seconds: Number.isFinite(timestamp) ? Math.max(0, Math.floor((now - timestamp) / 1000)) : null,
       indexed_files: index.files.length, indexed_languages: languages,
-      source_freshness: 'not_checked', excluded_files: null,
-      limitations: ['Indexed languages describe observed files, not all supported languages.',
-        'Excluded files and call-edge completeness are not measured by this snapshot.',
-        ...(!matches ? ['This index belongs to a different repository; do not rely on its results.'] : [])],
-    };
+    }, matches, now);
   } catch (error) {
     return { state: error.code === 'ENOENT' ? 'missing' : 'unreadable', path: artifact,
       source_freshness: 'unknown', excluded_files: null,

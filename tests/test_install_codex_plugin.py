@@ -180,12 +180,16 @@ class InstallCodexPluginTests(unittest.TestCase):
             (mcp_dir / "package.json").write_text("{}", encoding="utf-8")
             (mcp_dir / "package-lock.json").write_text("{}", encoding="utf-8")
 
-            with mock.patch.object(install_codex_plugin.subprocess, "run") as run_mock:
+            npm = str(Path(tmp) / "bin" / "npm")
+            with (
+                mock.patch.object(install_codex_plugin.shutil, "which", return_value=npm),
+                mock.patch.object(install_codex_plugin.subprocess, "run") as run_mock,
+            ):
                 install_codex_plugin.prepare_mcp_dependencies(plugin_root)
 
             run_mock.assert_called_once()
             args, kwargs = run_mock.call_args
-            self.assertEqual(args[0], ["npm", "ci", "--omit=dev"])
+            self.assertEqual(args[0], [npm, "ci", "--omit=dev"])
             self.assertEqual(kwargs["cwd"], mcp_dir)
             self.assertTrue(kwargs["check"])
 

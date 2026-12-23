@@ -9,10 +9,13 @@
     "start": "node index.js",
     "postinstall": "node install-binary.mjs",
     "test": "node --test",
-    "check": "node --check index.js && node --check install-binary.mjs && node --check resolve-binary.js && node --check watch-state.js && node --check export-paths.js && node --check mcp-spec-2025-11-25.js && node --check output-schemas.js && node --check evidence-contract.js && node --check workflow.js && node --check envelope.js && node --check guide.js && node --check compact.js && node --check harness-tasks.js && node --check harness-review.js"
+    "check": "node --check index.js && node --check install-binary.mjs && node --check resolve-binary.js && node --check watch-state.js && node --check export-paths.js && node --check mcp-spec-2025-11-25.js && node --check wire-2026.js && node --check review-completion.js && node --check cli-process.js && node --check tool-interaction.js && node --check index-resources.js && node --check app-ui.js && node --check app-view.js && node --check app-results.js && node --check output-schemas.js && node --check evidence-contract.js && node --check workflow.js && node --check envelope.js && node --check guide.js && node --check compact.js && node --check harness-tasks.js && node --check harness-review.js"
   },
   "dependencies": {
+    "@modelcontextprotocol/client": "2.6.0",
+    "@modelcontextprotocol/ext-apps": "2.2.0",
     "@modelcontextprotocol/sdk": "1.32.2",
+    "@modelcontextprotocol/server": "2.6.0",
     "zod": "4.6.7"
   },
   "license": "MIT OR Apache-2.0",

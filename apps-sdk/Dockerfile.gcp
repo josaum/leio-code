@@ -23,6 +23,7 @@ RUN apt-get update \
 COPY --from=leio-bin /usr/local/bin/leio-code /usr/local/bin/leio-code
 RUN /usr/local/bin/leio-code --help >/dev/null
 COPY mcp ./mcp
+RUN npm ci --prefix mcp --omit=dev --ignore-scripts --no-audit --no-fund
 
 WORKDIR /opt/leio-code/apps-sdk
 
@@ -34,6 +35,7 @@ COPY apps-sdk/tenant-scope.mjs ./tenant-scope.mjs
 COPY apps-sdk/repo-url.js ./repo-url.js
 COPY apps-sdk/output-schemas.js ./output-schemas.js
 COPY apps-sdk/tool-annotations.js ./tool-annotations.js
+COPY apps-sdk/tool-name-map.js apps-sdk/graph-result.js ./
 COPY apps-sdk/validate-repo-url.mjs ./validate-repo-url.mjs
 COPY apps-sdk/server.js ./server.js
 COPY apps-sdk/auth-summary.mjs ./auth-summary.mjs

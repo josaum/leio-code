@@ -133,7 +133,7 @@ fn bounded_source(root: &Path, relative: &Path) -> Option<String> {
 fn rust_parser() -> Option<Parser> {
     let mut parser = Parser::new();
     parser
-        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .set_language(&crate::parser_support::ts_language(SourceLanguage::Rust)?)
         .ok()?;
     Some(parser)
 }

@@ -11,6 +11,7 @@
 // `params`, `returns`) per the JSON Schema Service Descriptor proposal,
 // while `inputSchema`/`outputSchema` carry the full MCP contracts verbatim
 // for JSON-Schema-aware consumers.
+import { PROTOCOL_VERSION } from "./mcp-spec-2025-11-25.js";
 import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -64,14 +65,16 @@ function request(method, params) {
   });
 }
 
-const initialize = await request("initialize", {
-  protocolVersion: "2025-11-25",
-  capabilities: {},
-  clientInfo: { name: "service-descriptor-generator", version: "1.0.0" },
-});
-child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
-
-const listing = await request("tools/list", {});
+const _meta = {
+  "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
+  "io.modelcontextprotocol/clientCapabilities": {},
+  "io.modelcontextprotocol/clientInfo": { name: "service-descriptor-generator", version: "1.0.0" },
+};
+const { result: discovery } = await request("server/discover", { _meta });
+if (!discovery?.supportedVersions.includes(PROTOCOL_VERSION)) {
+  throw new Error("MCP discovery failed. Refusing to write the descriptor.");
+}
+const listing = await request("tools/list", { _meta });
 const tools = listing.result?.tools ?? [];
 if (tools.length === 0) {
   throw new Error("tools/list returned no tools; refusing to write an empty descriptor");
@@ -102,10 +105,10 @@ const descriptor = {
   title: "LEIO Code MCP Service Descriptor",
   description: `Service descriptor for the LEIO Code stdio MCP server (${tools.length} tools). Generated from tools/list — do not edit by hand; regenerate with \`node mcp/generate-descriptor.mjs\`.`,
   type: "object",
-  protocolVersion: initialize.result?.protocolVersion,
-  serverInfo: initialize.result?.serverInfo,
-  capabilities: initialize.result?.capabilities,
-  instructions: initialize.result?.instructions,
+  protocolVersion: PROTOCOL_VERSION,
+  serverInfo: discovery._meta["io.modelcontextprotocol/serverInfo"],
+  capabilities: discovery.capabilities,
+  instructions: discovery.instructions,
   tools: tools.map((tool) => ({
     name: tool.name,
     title: tool.title,

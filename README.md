@@ -23,10 +23,13 @@ explores. Each repository keeps its own index and JSON-LD evidence trail.
 | Check what a change might affect | Indexed callers, callees, imports and concrete callsites |
 | Explore without losing its place | Named sessions, a cursor, selection, back and forward |
 | Leave inspectable evidence | Repository-local artifacts and JSON-LD provenance events |
+| Stream files of any extension, including Markdown and supported documents | [Local Arrow batches and optional code declarations](docs/CLI-GUIDE.md#stream-local-text) via `leio-code --repo . ingest --output project.arrows` |
 
-Code indexing and navigation run locally. Optional configured services have their
-own network behavior. Retrieval is a starting point for inspection; indexed
-relationships do not prove runtime behavior or complete call coverage.
+The CLI and local MCP use a [repository-trained code graph encoder](docs/research/CODE_ENCODER.md)
+by default. The first index fits it on CPU in Rust. Later requests reuse
+the model until the indexed code changes. No model download, Torch or API key
+is needed. Optional configured services have their own network behavior.
+Inspect suggested files before inferring runtime behavior from a ranking.
 
 ## Watch the workflow
 

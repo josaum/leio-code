@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  CACHE_HINTS,
   ANNOTATION_PRESETS,
   IMPLEMENTATION_APPS_SDK,
   IMPLEMENTATION_STDIO,
@@ -21,9 +22,6 @@ import {
   STDIO_TOOL_CATALOG,
   TOOL_EXECUTION_FORBIDDEN,
   appsSdkServerOptions,
-  assertSupportedRequestProtocolVersion,
-  buildDiscoverResult,
-  decorateCacheableResult,
   assertToolName,
   executionErrorResult,
   finalizeCallToolResult,
@@ -67,14 +65,14 @@ test("serverInfo matches schema.ts Implementation", () => {
 
 test("initialize advertises tools capability and instructions", () => {
   const stdio = stdioServerOptions();
-  assert.deepEqual(stdio.capabilities.tools, {});
+  assert.equal(stdio.capabilities.tools.listChanged, false);
   assert.match(stdio.instructions, /2026-07-28/);
   assert.match(stdio.instructions, /isError/);
   assert.match(INSTRUCTIONS_STDIO, /leio_code_status/);
 
   const apps = appsSdkServerOptions();
-  assert.deepEqual(apps.capabilities.tools, {});
-  assert.deepEqual(apps.capabilities.resources, {});
+  assert.equal(apps.capabilities.tools.listChanged, false);
+  assert.equal(apps.capabilities.resources.listChanged, false);
   assert.match(apps.instructions, /repo_url/);
   assert.match(INSTRUCTIONS_APPS_SDK, /CallToolResult.isError/);
 });
@@ -196,25 +194,6 @@ test("2026-07-28 error codes and per-request version validation", () => {
   assert.equal(MCP_ERROR_MISSING_REQUIRED_CLIENT_CAPABILITY, -32021);
   assert.equal(MCP_ERROR_UNSUPPORTED_PROTOCOL_VERSION, -32022);
 
-  assert.equal(assertSupportedRequestProtocolVersion({}), "2026-07-28");
-  assert.equal(
-    assertSupportedRequestProtocolVersion({
-      params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2025-11-25" } },
-    }),
-    "2025-11-25",
-  );
-  assert.throws(
-    () =>
-      assertSupportedRequestProtocolVersion({
-        params: { _meta: { "io.modelcontextprotocol/protocolVersion": "1999-01-01" } },
-      }),
-    (err) =>
-      err.code === -32022 &&
-      err.data?.requested === "1999-01-01" &&
-      Array.isArray(err.data?.supported) &&
-      err.data.supported.includes("2026-07-28"),
-  );
-
   const mismatch = validateHttpProtocolRequest({
     headers: { "mcp-protocol-version": "2026-07-28" },
     body: {
@@ -235,7 +214,7 @@ test("2026-07-28 error codes and per-request version validation", () => {
   assert.equal(unsupportedHeader?.status, 400);
   assert.equal(unsupportedHeader?.body?.error?.code, -32022);
   assert.deepEqual(unsupportedHeader?.body?.error?.data, {
-    supported: ["2026-07-28", "2025-11-25"],
+    supported: [PROTOCOL_VERSION],
     requested: "2020-01-01",
   });
 
@@ -262,24 +241,15 @@ test("2026-07-28 error codes and per-request version validation", () => {
   );
 });
 
-test("discover result lists both protocol eras", () => {
-  const discovered = buildDiscoverResult({
-    implementation: IMPLEMENTATION_STDIO,
-    capabilities: { tools: {} },
-    instructions: INSTRUCTIONS_STDIO,
-  });
-  assert.equal(discovered.resultType, "complete");
-  assert.deepEqual(discovered.supportedVersions, SUPPORTED_PROTOCOL_VERSIONS);
-  assert.equal(discovered.cacheScope, "public");
-  assert.equal(typeof discovered.ttlMs, "number");
-  assert.ok(discovered.capabilities.tools);
-});
-
-test("decorateCacheableResult fills ttlMs and resultType", () => {
-  const decorated = decorateCacheableResult({ tools: [{ name: "a" }] });
-  assert.equal(decorated.resultType, "complete");
-  assert.equal(decorated.ttlMs, 300_000);
-  assert.equal(decorated.cacheScope, "public");
+test("every advertised cacheable operation has an integer TTL and explicit visibility", () => {
+  assert.deepEqual(Object.keys(CACHE_HINTS).sort(), [
+    "prompts/list", "resources/list", "resources/read", "resources/templates/list",
+    "server/discover", "tools/list",
+  ]);
+  for (const [method, value] of Object.entries(CACHE_HINTS)) {
+    assert.ok(Number.isSafeInteger(value.ttlMs) && value.ttlMs >= 0, method);
+    assert.equal(value.cacheScope, method === "resources/read" ? "private" : "public");
+  }
 });
 
 test("stdio server source is wired to the dual-era contract", () => {
@@ -316,7 +286,7 @@ test("stdio initialize still works for legacy clients and discover is registered
   });
 
   assert.equal(client.getServerCapabilities()?.tools !== undefined, true);
-  assert.equal(client.getServerCapabilities()?.tools?.listChanged, undefined);
+  assert.equal(client.getServerCapabilities()?.tools?.listChanged, false);
   const info = client.getServerVersion();
   assert.equal(info.name, "leio-code");
   assert.equal(info.version, PACKAGE_VERSION);
@@ -332,12 +302,10 @@ test("stdio initialize still works for legacy clients and discover is registered
   assert.equal(find.outputSchema?.type, "object");
   assert.equal(find.execution?.taskSupport ?? "forbidden", "forbidden");
 
-  const unknown = await client.callTool({
-    name: "not_a_real_tool",
-    arguments: {},
-  });
-  assert.equal(unknown.isError, true);
-  assert.match(unknown.content[0].text, /-32602|not found/i);
+  await assert.rejects(
+    client.callTool({ name: "not_a_real_tool", arguments: {} }),
+    error => error.code === -32602,
+  );
 
   const missingNeedle = await client.callTool({
     name: "leio_code_graph",
@@ -348,21 +316,7 @@ test("stdio initialize still works for legacy clients and discover is registered
   assert.equal(missingNeedle.structuredContent?.ok, false);
   assert.equal(missingNeedle.resultType ?? "complete", "complete");
 
-  const { z } = await import("zod");
-  const discovered = await client.request(
-    { method: "server/discover" },
-    z
-      .object({
-        resultType: z.string(),
-        supportedVersions: z.array(z.string()),
-        capabilities: z.record(z.string(), z.unknown()),
-        ttlMs: z.number(),
-        cacheScope: z.string(),
-      })
-      .passthrough(),
-  );
-  assert.deepEqual(discovered.supportedVersions, SUPPORTED_PROTOCOL_VERSIONS);
-  assert.equal(discovered.resultType, "complete");
+  assert.equal(missingNeedle._meta["io.leio/mcpProtocolVersion"], LEGACY_PROTOCOL_VERSION);
 });
 
 test("server/discover answers before initialize (2026-07-28 probe)", async () => {
@@ -410,59 +364,35 @@ test("server/discover answers before initialize (2026-07-28 probe)", async () =>
   assert.equal(message.result.resultType, "complete");
   assert.deepEqual(
     message.result.supportedVersions,
-    SUPPORTED_PROTOCOL_VERSIONS,
+    [PROTOCOL_VERSION],
   );
   assert.ok(message.result.capabilities.tools);
 });
 
 test("protocol edge cases: headers, errors, resources, and lazy tool access", async () => {
-  const { ErrorCode, McpError } = await import("@modelcontextprotocol/sdk/types.js");
-  const { installLazyToolAccess, installModernProtocol } = await import(
-    "./mcp-spec-2025-11-25.js"
-  );
-
-  // Header extraction: null headers, Map/Headers.get, array values
   assert.equal(isStatelessHttpRequest({ headers: null, body: null }), false);
-  const mapHeaders = new Map([["mcp-protocol-version", "2026-07-28"]]);
-  assert.equal(
-    validateHttpProtocolRequest({
-      headers: mapHeaders,
-      body: [{ jsonrpc: "2.0", id: 1, method: "tools/list" }],
-    }),
-    null,
-  );
-  assert.equal(
-    validateHttpProtocolRequest({
-      headers: { "MCP-Protocol-Version": ["2026-07-28"] },
-      body: [{ jsonrpc: "2.0", id: 1, method: "tools/list" }],
-    }),
-    null,
-  );
+  const body = { jsonrpc: "2.0", id: 0, method: "tools/list", params: { _meta: {
+    "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
+    "io.modelcontextprotocol/clientCapabilities": {},
+  } } };
+  for (const headers of [
+    new Map([["mcp-protocol-version", PROTOCOL_VERSION], ["mcp-method", body.method]]),
+    { "MCP-Protocol-Version": [PROTOCOL_VERSION], "Mcp-Method": body.method },
+  ]) {
+    assert.equal(validateHttpProtocolRequest({ headers, body }), null);
+    assert.equal(validateHttpProtocolRequest({ headers, body: [body] }).body.error.code, -32600);
+  }
 
-  // Body meta unsupported version (non-discover/initialize)
-  const badMeta = validateHttpProtocolRequest({
-    headers: {},
-    body: [
-      null,
-      {
-        jsonrpc: "2.0",
-        id: 9,
-        method: "tools/list",
-        params: { _meta: { "io.modelcontextprotocol/protocolVersion": "1999-01-01" } },
-      },
-    ],
+  const future = "2099-01-01";
+  const bad = validateHttpProtocolRequest({
+    headers: { "mcp-protocol-version": future, "mcp-method": "server/discover" },
+    body: { ...body, method: "server/discover", params: { _meta: {
+      ...body.params._meta, "io.modelcontextprotocol/protocolVersion": future,
+    } } },
   });
-  assert.equal(badMeta?.status, 400);
-  assert.equal(badMeta?.body?.error?.code, MCP_ERROR_UNSUPPORTED_PROTOCOL_VERSION);
-
-  // server/discover with unsupported header version is allowed
-  assert.equal(
-    validateHttpProtocolRequest({
-      headers: { "mcp-protocol-version": "2099-01-01" },
-      body: { jsonrpc: "2.0", id: 1, method: "server/discover" },
-    }),
-    null,
-  );
+  assert.equal(bad.status, 400);
+  assert.equal(bad.body.error.code, MCP_ERROR_UNSUPPORTED_PROTOCOL_VERSION);
+  assert.equal(bad.body.error.data.requested, future);
 
   // errorMessage & finalizeCallToolResult edge cases
   assert.equal(executionErrorResult("string failure").structuredContent.error, "string failure");
@@ -483,111 +413,23 @@ test("protocol edge cases: headers, errors, resources, and lazy tool access", as
     "text",
   );
 
-  // installModernProtocol with initialize echo & resource handlers
-  const handlers = new Map([
-    [
-      "initialize",
-      async () => ({
-        protocolVersion: "2025-11-25",
-        capabilities: { tools: {} },
-        serverInfo: IMPLEMENTATION_STDIO,
-      }),
-    ],
-    ["tools/list", async () => ({ tools: [] })],
-    ["tools/call", async () => ({ content: [{ type: "text", text: "ok" }] })],
-    ["resources/list", async () => ({ resources: [] })],
-    ["resources/templates/list", async () => ({ resourceTemplates: [] })],
-    [
-      "resources/read",
-      async (req) => {
-        if (req.params?.uri === "test://invalid") {
-          throw new McpError(ErrorCode.InvalidParams, "bad uri", { detail: 1 });
-        }
-        if (req.params?.uri === "test://internal") {
-          throw new McpError(ErrorCode.InternalError, "boom");
-        }
-        if (req.params?.uri === "test://missing") {
-          throw new Error("missing");
-        }
-        return { contents: [{ uri: req.params?.uri, text: "data" }] };
-      },
-    ],
-  ]);
-  const fakeMcpServer = {
-    server: {
-      _capabilities: {
-        tools: { listChanged: true },
-        resources: { listChanged: true },
-      },
-      _requestHandlers: handlers,
-      setRequestHandler(schema, fn) {
-        const method =
-          schema?.shape?.method?._def?.value ?? "initialize";
-        handlers.set(method, fn);
-      },
-    },
-  };
+  for (const value of [0, false, "text", null, [1, 2]]) {
+    const result = finalizeCallToolResult({ structuredContent: value });
+    assert.deepEqual(result.structuredContent, value);
+    assert.equal(result.content[0].text, JSON.stringify(value));
+  }
+});
 
-  installModernProtocol(fakeMcpServer, {
-    implementation: IMPLEMENTATION_APPS_SDK,
-    capabilities: { tools: {}, resources: {} },
-  });
-  fakeMcpServer.sendToolListChanged();
-  fakeMcpServer.sendResourceListChanged();
-  assert.equal(fakeMcpServer.server._capabilities.tools.listChanged, undefined);
-  assert.equal(fakeMcpServer.server._capabilities.resources.listChanged, undefined);
-
-  const initRes = await handlers.get("initialize")(
-    { params: { protocolVersion: "2026-07-28" } },
-    {},
-  );
-  assert.equal(initRes.protocolVersion, "2026-07-28");
-
-  const resList = await handlers.get("resources/list")({}, {});
-  assert.equal(resList.resultType, "complete");
-
-  const tplList = await handlers.get("resources/templates/list")({}, {});
-  assert.equal(tplList.resultType, "complete");
-
-  const readOk = await handlers.get("resources/read")(
-    { params: { uri: "test://ok" } },
-    {},
-  );
-  assert.equal(readOk.resultType, "complete");
-
-  await assert.rejects(
-    () => handlers.get("resources/read")({ params: { uri: "test://invalid" } }, {}),
-    (err) => err.code === ErrorCode.InvalidParams && err.data?.uri === "test://invalid" && err.data?.detail === 1,
-  );
-  await assert.rejects(
-    () => handlers.get("resources/read")({ params: { uri: "test://internal" } }, {}),
-    (err) => err.code === ErrorCode.InternalError,
-  );
-  await assert.rejects(
-    () => handlers.get("resources/read")({ params: { uri: "test://missing" } }, {}),
-    (err) => err.code === ErrorCode.InvalidParams && err.data?.uri === "test://missing",
-  );
-
-  // installLazyToolAccess error & retry branches
-  assert.throws(
-    () => installLazyToolAccess({ server: {} }, () => {}),
-    /_requestHandlers map/,
-  );
-  assert.throws(
-    () => installLazyToolAccess({ server: { _requestHandlers: new Map() } }, () => {}),
-    /registered before connecting/,
-  );
-
+test("catalog gate shares concurrent setup and retries a failed attempt", async () => {
+  const { installLazyToolAccess } = await import("./mcp-spec-2025-11-25.js");
+  const gates = new Map();
   let attempts = 0;
-  installLazyToolAccess(fakeMcpServer, async () => {
-    attempts += 1;
-    if (attempts === 1) {
-      throw new Error("transient prepare error");
-    }
+  installLazyToolAccess({ server: { use: (method, gate) => gates.set(method, gate) } }, async () => {
+    if (++attempts === 1) throw new Error("catalog temporarily unavailable");
   });
-  await assert.rejects(() => handlers.get("tools/list")({}, {}), /transient prepare error/);
-  const afterRetry = await handlers.get("tools/list")({}, {});
-  assert.equal(afterRetry.resultType, "complete");
-  const callRes = await handlers.get("tools/call")({}, {});
-  assert.equal(callRes.resultType, "complete");
+  const ctx = { mcpReq: { signal: new AbortController().signal } };
+  const call = method => gates.get(method)({}, ctx, () => method);
+  await assert.rejects(call("tools/list"), /temporarily unavailable/);
+  assert.deepEqual(await Promise.all([call("tools/list"), call("tools/call")]), ["tools/list", "tools/call"]);
+  assert.equal(attempts, 2);
 });

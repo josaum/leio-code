@@ -8,6 +8,8 @@ import { spawn } from "node:child_process";
 import {
   buildPkceAuthorizationUrl,
   exchangeAuthorizationCode,
+  loadIssuer,
+  verifyIssuer,
 } from "./pkce.mjs";
 
 function parseArgs(argv) {
@@ -20,6 +22,7 @@ function parseArgs(argv) {
     else if (value === "--redirect-uri") args.redirectUri = argv[++i];
     else if (value === "--scopes") args.scopes = argv[++i];
     else if (value === "--resource") args.resource = argv[++i];
+    else if (value === "--response-issuer") args.responseIssuer = argv[++i];
     else if (value === "--code") args.code = argv[++i];
     else if (value === "--code-verifier") args.codeVerifier = argv[++i];
     else if (value === "--state") args.state = argv[++i];
@@ -107,6 +110,7 @@ function renderCallbackHtml({ ok, title, body }) {
 async function waitForAuthorizationCode({
   redirectUri,
   expectedState,
+  authority,
   timeoutMs,
 }) {
   const redirect = new URL(redirectUri);
@@ -123,39 +127,21 @@ async function waitForAuthorizationCode({
         return;
       }
 
-      const error = requestUrl.searchParams.get("error");
-      const errorDescription = requestUrl.searchParams.get("error_description");
-      const state = requestUrl.searchParams.get("state");
-      const code = requestUrl.searchParams.get("code");
-
-      if (error) {
-        res.writeHead(400, { "content-type": "text/html; charset=utf-8" });
-        res.end(
-          renderCallbackHtml({
-            ok: false,
-            title: "Login failed",
-            body: `${error}${errorDescription ? `: ${errorDescription}` : ""}`,
-          }),
-        );
+      // Validate even error callbacks, before displaying any response.
+      try {
+        verifyIssuer(requestUrl.searchParams, authority);
+        const states = requestUrl.searchParams.getAll("state");
+        if (states.length !== 1 || states[0] !== expectedState) throw new Error("Authorization state mismatch");
+        if (requestUrl.searchParams.has("error")) throw new Error("Authorization failed");
+      } catch (error) {
+        res.writeHead(400, { "content-type": "text/plain; charset=utf-8" });
+        res.end("Authorization callback rejected.");
         server.close();
-        reject(new Error(`Authorization failed: ${errorDescription || error}`));
+        reject(error);
         return;
       }
-
-      if (state !== expectedState) {
-        res.writeHead(400, { "content-type": "text/html; charset=utf-8" });
-        res.end(
-          renderCallbackHtml({
-            ok: false,
-            title: "State mismatch",
-            body: "The returned state does not match the PKCE session.",
-          }),
-        );
-        server.close();
-        reject(new Error("Authorization callback state mismatch."));
-        return;
-      }
-
+      const codes = requestUrl.searchParams.getAll("code");
+      const code = codes.length === 1 ? codes[0] : null;
       if (!code) {
         res.writeHead(400, { "content-type": "text/html; charset=utf-8" });
         res.end(
@@ -258,6 +244,7 @@ async function main() {
     );
   }
 
+  const authority = await loadIssuer(issuer);
   const state = args.state ?? base64Url(randomBytes(16));
   const nonce = args.nonce ?? base64Url(randomBytes(16));
   const { authorization_url, code_verifier, code_challenge } =
@@ -273,6 +260,9 @@ async function main() {
     });
 
   if (args.exchangeCode) {
+    const responseParams = new URLSearchParams();
+    if (args.responseIssuer !== undefined) responseParams.set("iss", args.responseIssuer);
+    verifyIssuer(responseParams, authority);
     if (!args.code) {
       throw new Error("--code is required with --exchange-code");
     }
@@ -286,7 +276,8 @@ async function main() {
       );
     }
     const token = await exchangeAuthorizationCode({
-      issuerUrl: issuer,
+      issuerUrl: authority.issuer,
+      resource,
       clientId,
       clientSecret: envOr(args.clientSecret, process.env.KEYCLOAK_CLIENT_SECRET),
       redirectUri,
@@ -301,6 +292,7 @@ async function main() {
     const codePromise = waitForAuthorizationCode({
       redirectUri,
       expectedState: state,
+      authority,
       timeoutMs,
     });
 
@@ -314,7 +306,8 @@ async function main() {
 
     const code = await codePromise;
     const token = await exchangeAuthorizationCode({
-      issuerUrl: issuer,
+      issuerUrl: authority.issuer,
+      resource,
       clientId,
       clientSecret: envOr(args.clientSecret, process.env.KEYCLOAK_CLIENT_SECRET),
       redirectUri,
@@ -323,7 +316,7 @@ async function main() {
     });
 
     if (outputPath) {
-      await writeFile(outputPath, `${JSON.stringify(token, null, 2)}\n`, "utf8");
+      await writeFile(outputPath, JSON.stringify(token, null, 2) + "\n", { mode: 0o600 });
       process.stdout.write(`token written to ${outputPath}\n`);
     }
 

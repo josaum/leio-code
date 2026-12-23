@@ -1,5 +1,15 @@
 # Measured, with the receipts
 
+The [code encoder study](research/CODE_ENCODER.md) compares three modes
+on 888 queries from 12 new repositories. With an ordinary index, mean
+file recall at five was 53.40% with the encoder disabled, 57.83% with
+lexical evidence and 58.80% with the full model. The study also covers
+query cost, refitting, regressions, graph exports and 75 issue reports.
+
+The [earlier retrieval study](research/RETRIEVAL_REPLAY.md) covers the
+parser, O-Laya ranking and shortlist distillation. The measurements
+below cover the earlier 2.6.2 release.
+
 LEIO adds ranked context, structural queries and a navigation session to your
 agent's workflow. These local measurements show what that costs and how well
 retrieval performs on the checked-in development tasks.
@@ -8,8 +18,7 @@ Measured **9 September 2026**, Apple M1, macOS 26.5.2, release binary
 `2.6.2 (377ee12faf61, clean)`, against source revision
 [`377ee12`](https://github.com/josaum/leio-code/tree/377ee12faf616acb9f84688de867097579c74df2).
 [Machine-readable results](../benchmarks/public-results.json).
-The current crate is 2.8.0. This page is the 2.6.2 receipt; it was not re-run
-for that release.
+The current crate is 2.8.0. The navigation measurements below apply to 2.6.2.
 
 ## Multi-step investigations through stdio MCP
 

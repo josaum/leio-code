@@ -52,6 +52,8 @@ if [[ ! -f "${MCP_DIR}/index.js" ]]; then
 fi
 
 if [[ ! -d "${MCP_DIR}/node_modules/@modelcontextprotocol/sdk" ]] \
+  || [[ ! -d "${MCP_DIR}/node_modules/@modelcontextprotocol/server" ]] \
+  || [[ ! -d "${MCP_DIR}/node_modules/@modelcontextprotocol/ext-apps" ]] \
   || [[ ! -d "${MCP_DIR}/node_modules/zod" ]]; then
   if command -v pnpm >/dev/null 2>&1; then
     pnpm install --dir "${MCP_DIR}" --prod --ignore-scripts --ignore-workspace >/dev/null

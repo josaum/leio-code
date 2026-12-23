@@ -16,6 +16,8 @@
 //! Bump [`CODE_GRAPH_VERSION`] / [`QUERY_CACHE_VERSION`] when the schemas
 //! change so stale caches force a rebuild.
 
+pub(crate) mod file_links;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::hash::Hash;
@@ -23,13 +25,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
+use crate::parser_support::{declaration, ts_language};
 use anyhow::{Context, Result};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
-use tree_sitter::{Language, Node, Parser};
+use tree_sitter::{Node, Parser};
 
 use crate::jsonc::parse_jsonc;
 use crate::model::{
@@ -42,7 +44,8 @@ use crate::model::{
 // instead of its type argument.
 // Version 7 stores what a Sounio call resolves through: the receiver's type as
 // the compiler's lowering sees it, and the type a declaration states.
-const CODE_GRAPH_VERSION: u32 = 7;
+// Version 8 also resolves local Python imports at the correct package depth.
+pub(crate) const CODE_GRAPH_VERSION: u32 = 8;
 /// Query-cache schema version. Bump when cache fields or importer index keys
 /// change so stale `query-cache.json` files force a rebuild.
 ///
@@ -55,7 +58,8 @@ const CODE_GRAPH_VERSION: u32 = 7;
 ///
 /// v12 follows code-graph version 7: the Sounio call edges of a v11 cache
 /// were resolved by other rules.
-pub(crate) const QUERY_CACHE_VERSION: u32 = 12;
+/// v13 also indexes local Python modules at the project root and under src/.
+pub(crate) const QUERY_CACHE_VERSION: u32 = 13;
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const PROV_SPECIALIZATION_OF: &str = "http://www.w3.org/ns/prov#specializationOf";
 
@@ -341,8 +345,11 @@ pub fn code_graph_source_fingerprint(index: &RepoIndex) -> String {
 
 pub fn code_graph_refresh_reason(index: &RepoIndex, output_dir: &Path) -> Option<String> {
     let manifest_path = default_code_graph_manifest_path(output_dir);
-    let raw = fs::read_to_string(&manifest_path).ok()?;
-    let manifest: CodeGraphManifest = match serde_json::from_str(&raw) {
+    // None means the graph is current. A missing or unreadable manifest
+    // cannot establish that the cache belongs to this source snapshot.
+    let manifest: CodeGraphManifest = match fs::read(&manifest_path)
+        .and_then(|raw| serde_json::from_slice(&raw).map_err(std::io::Error::from))
+    {
         Ok(manifest) => manifest,
         Err(error) => {
             return Some(format!(
@@ -410,11 +417,9 @@ pub fn export_code_graph(
     let graph_path = output_dir.join("graph.nq");
     let manifest_path = default_code_graph_manifest_path(output_dir);
     let query_cache_path = default_code_graph_cache_path(output_dir);
-    fs::write(&graph_path, build.nquads.as_bytes())
+    crate::sidecar::write_atomic(&graph_path, build.nquads.as_bytes())
         .with_context(|| format!("failed to write {}", graph_path.display()))?;
-    let query_cache_raw = serde_json::to_string_pretty(&build.query_cache)
-        .context("failed to serialize code graph query cache")?;
-    fs::write(&query_cache_path, query_cache_raw)
+    crate::sidecar::write_atomic_json(&query_cache_path, &build.query_cache)
         .with_context(|| format!("failed to write {}", query_cache_path.display()))?;
     if let Ok(sidecar_raw) = serde_json::to_vec(&build.parsed_sidecar) {
         let _ = crate::sidecar::write_atomic(&parsed_sidecar_path, &sidecar_raw);
@@ -442,9 +447,7 @@ pub fn export_code_graph(
         source_fingerprint: code_graph_source_fingerprint(index),
         code_namespace: build.code_namespace.clone(),
     };
-    let manifest_raw = serde_json::to_string_pretty(&manifest)
-        .context("failed to serialize code graph manifest")?;
-    fs::write(&manifest_path, manifest_raw)
+    crate::sidecar::write_atomic_json(&manifest_path, &manifest)
         .with_context(|| format!("failed to write {}", manifest_path.display()))?;
 
     Ok(QueryEnvelope {
@@ -1386,11 +1389,43 @@ fn parse_file_graph(
     if language == SourceLanguage::Rdf {
         return Ok(parse_rdf_file_graph(path, source, repo_slug, revision));
     }
-    if language == SourceLanguage::Sql {
-        return Ok(parse_sql_file_graph(path, source, repo_slug, revision));
-    }
-    if language == SourceLanguage::Kotlin {
-        return Ok(parse_kotlin_file_graph(path, source, repo_slug, revision));
+    if matches!(language, SourceLanguage::Sql | SourceLanguage::Kotlin) {
+        let definitions = crate::indexer::extract_symbols(path, language, source)
+            .into_iter()
+            .map(|symbol| {
+                // Published SQL graph identities use the module kind for all schema objects.
+                let kind = if language == SourceLanguage::Sql {
+                    SymbolKind::Module
+                } else {
+                    symbol.kind
+                };
+                let stable_iri = mint_symbol_iri(repo_slug, path, language, kind, &symbol.name);
+                Definition {
+                    occurrence_iri: mint_occurrence_iri(
+                        &stable_iri,
+                        revision,
+                        symbol.line,
+                        symbol.line,
+                    ),
+                    stable_iri,
+                    qual_name: symbol.name.clone(),
+                    name: symbol.name,
+                    kind,
+                    public: false,
+                    stated_type: None,
+                    start_line: symbol.line,
+                    end_line: symbol.line,
+                }
+            })
+            .collect();
+        return Ok(ParsedFileGraph {
+            path: path.to_owned(),
+            language,
+            file_iri: mint_file_iri(repo_slug, path),
+            definitions,
+            imports: Vec::new(),
+            calls: Vec::new(),
+        });
     }
     let ts_language = ts_language(language)
         .with_context(|| format!("language {} is not supported", language.as_str()))?;
@@ -1407,9 +1442,29 @@ fn parse_file_graph(
         .parse(parser_source.as_ref(), None)
         .with_context(|| format!("tree-sitter returned no parse tree for {}", path))?;
 
+    Ok(walk_file_graph(
+        tree.root_node(),
+        parser_source.as_ref(),
+        language,
+        path,
+        repo_slug,
+        revision,
+    ))
+}
+
+// The streaming encoder can pass an existing tree. Use the same scopes
+// and receiver handling as a full RDF graph export.
+fn walk_file_graph(
+    root: Node<'_>,
+    source: &str,
+    language: SourceLanguage,
+    path: &str,
+    repo_slug: &str,
+    revision: &str,
+) -> ParsedFileGraph {
     let file_iri = mint_file_iri(repo_slug, path);
     let mut walker = FileGraphWalker {
-        source: parser_source.as_ref(),
+        source,
         language,
         path,
         repo_slug,
@@ -1423,7 +1478,7 @@ fn parse_file_graph(
         imports: Vec::new(),
         calls: Vec::new(),
     };
-    walker.walk(tree.root_node());
+    walker.walk(root);
     let FileGraphWalker {
         definitions,
         imports,
@@ -1431,106 +1486,13 @@ fn parse_file_graph(
         ..
     } = walker;
 
-    Ok(ParsedFileGraph {
+    ParsedFileGraph {
         path: path.to_string(),
         language,
         file_iri,
         definitions,
         imports,
         calls,
-    })
-}
-
-fn parse_sql_file_graph(
-    path: &str,
-    source: &str,
-    repo_slug: &str,
-    revision: &str,
-) -> ParsedFileGraph {
-    let file_iri = mint_file_iri(repo_slug, path);
-    let pattern = Regex::new(r"(?i)\bcreate\s+(table|view|procedure|function)\s+(?:if\s+not\s+exists\s+)?([A-Za-z_][A-Za-z0-9_]*)").expect("sql graph declarations");
-    let definitions = pattern
-        .captures_iter(source)
-        .filter_map(|capture| {
-            let name = capture.get(2)?.as_str().to_string();
-            let line = source[..capture.get(0)?.start()]
-                .bytes()
-                .filter(|b| *b == b'\n')
-                .count()
-                + 1;
-            let stable_iri = mint_symbol_iri(
-                repo_slug,
-                path,
-                SourceLanguage::Sql,
-                SymbolKind::Module,
-                &name,
-            );
-            Some(Definition {
-                occurrence_iri: mint_occurrence_iri(&stable_iri, revision, line, line),
-                stable_iri,
-                name: name.clone(),
-                qual_name: name,
-                kind: SymbolKind::Module,
-                public: false,
-                stated_type: None,
-                start_line: line,
-                end_line: line,
-            })
-        })
-        .collect();
-    ParsedFileGraph {
-        path: path.to_string(),
-        language: SourceLanguage::Sql,
-        file_iri,
-        definitions,
-        imports: Vec::new(),
-        calls: Vec::new(),
-    }
-}
-
-fn parse_kotlin_file_graph(
-    path: &str,
-    source: &str,
-    repo_slug: &str,
-    revision: &str,
-) -> ParsedFileGraph {
-    let file_iri = mint_file_iri(repo_slug, path);
-    let pattern = Regex::new(r"(?m)^\s*(?:public\s+|private\s+|internal\s+|open\s+|data\s+|sealed\s+|abstract\s+)*(fun|class|object|interface)\s+([A-Za-z_][A-Za-z0-9_]*)").expect("kotlin graph declarations");
-    let definitions = pattern
-        .captures_iter(source)
-        .filter_map(|capture| {
-            let name = capture.get(2)?.as_str().to_string();
-            let kind = match capture.get(1)?.as_str() {
-                "fun" => SymbolKind::Function,
-                "interface" => SymbolKind::Interface,
-                _ => SymbolKind::Class,
-            };
-            let line = source[..capture.get(0)?.start()]
-                .bytes()
-                .filter(|b| *b == b'\n')
-                .count()
-                + 1;
-            let stable_iri = mint_symbol_iri(repo_slug, path, SourceLanguage::Kotlin, kind, &name);
-            Some(Definition {
-                occurrence_iri: mint_occurrence_iri(&stable_iri, revision, line, line),
-                stable_iri,
-                name: name.clone(),
-                qual_name: name,
-                kind,
-                public: false,
-                stated_type: None,
-                start_line: line,
-                end_line: line,
-            })
-        })
-        .collect();
-    ParsedFileGraph {
-        path: path.to_string(),
-        language: SourceLanguage::Kotlin,
-        file_iri,
-        definitions,
-        imports: Vec::new(),
-        calls: Vec::new(),
     }
 }
 
@@ -1705,17 +1667,23 @@ impl<'a> FileGraphWalker<'a> {
         let method_scope = is_sounio
             .then(|| crate::sounio::method_scope(node, source))
             .flatten();
-        if let Some((kind, name)) = definition_from_node(language, node, source) {
-            self.push_definition(node, kind, &name);
-            self.scopes.push(Scope {
-                name,
-                holds_methods: method_scope.is_some(),
-            });
-            (state.scope, state.owner) = (true, true);
+        if let Some((kind, name)) = declaration(language, node, source) {
+            // Initializer calls belong to the enclosing scope. Sounio's
+            // module-level var items provide a distinct declaration scope.
+            state.owner = is_sounio
+                || (kind != SymbolKind::Variable && node.kind() != "function_signature_item");
+            self.push_definition(node, kind, name, state.owner);
+            if state.owner {
+                self.scopes.push(Scope {
+                    name: name.to_owned(),
+                    holds_methods: method_scope.is_some(),
+                });
+                state.scope = true;
+            }
         } else if let Some(name) = method_scope {
             // An `impl` block names a type without declaring it.
             self.scopes.push(Scope {
-                name,
+                name: name.to_owned(),
                 holds_methods: true,
             });
             state.scope = true;
@@ -1747,7 +1715,7 @@ impl<'a> FileGraphWalker<'a> {
         }
     }
 
-    fn push_definition(&mut self, node: Node<'_>, kind: SymbolKind, name: &str) {
+    fn push_definition(&mut self, node: Node<'_>, kind: SymbolKind, name: &str, owner: bool) {
         let is_method = self.scopes.last().is_some_and(|scope| scope.holds_methods);
         let kind = match kind {
             SymbolKind::Function if is_method => SymbolKind::Method,
@@ -1775,7 +1743,9 @@ impl<'a> FileGraphWalker<'a> {
         {
             occurrence_iri.push_str(&format!(":byte:{}", node.start_byte()));
         }
-        self.owners.push(occurrence_iri.clone());
+        if owner {
+            self.owners.push(occurrence_iri.clone());
+        }
         self.definitions.push(Definition {
             stable_iri,
             occurrence_iri,
@@ -1791,35 +1761,6 @@ impl<'a> FileGraphWalker<'a> {
             end_line,
         });
     }
-}
-
-fn definition_from_node(
-    language: SourceLanguage,
-    node: Node<'_>,
-    source: &str,
-) -> Option<(SymbolKind, String)> {
-    let kind = symbol_kind(language, node.kind())?;
-    let name_node = node.child_by_field_name("name").or_else(|| {
-        if matches!(language, SourceLanguage::C | SourceLanguage::Cpp)
-            && node.kind() == "function_definition"
-        {
-            let declarator = node.child_by_field_name("declarator")?;
-            declarator
-                .child_by_field_name("declarator")
-                .or_else(|| declarator.child_by_field_name("name"))
-        } else {
-            None
-        }
-    })?;
-    let name = name_node
-        .utf8_text(source.as_bytes())
-        .ok()?
-        .trim()
-        .to_string();
-    if name.is_empty() {
-        return None;
-    }
-    Some((kind, name))
 }
 
 type ImportText = (String, String, Vec<String>, Vec<String>, Option<usize>);
@@ -2147,7 +2088,9 @@ fn python_import_module_specifiers(raw: &str) -> Vec<String> {
                     && name != "*"
                     && name.chars().all(|c| c.is_alphanumeric() || c == '_')
                 {
-                    out.push(format!("{module}.{name}"));
+                    // A relative prefix already ends at the right package.
+                    let join = if module.ends_with('.') { "" } else { "." };
+                    out.push(format!("{module}{join}{name}"));
                 }
             }
             return out;
@@ -2379,6 +2322,25 @@ fn js_imported_names(raw: &str) -> Vec<String> {
     out
 }
 
+// Both exports and the automatic encoder consult import aliases. Only
+// regular files under this checkout can provide resolution hints.
+fn resolver_config(root: &Path, path: &str) -> Option<String> {
+    use std::io::Read;
+    const LIMIT: u64 = 512 * 1024;
+    let path = root.join(path).canonicalize().ok()?;
+    if !path.starts_with(root.canonicalize().ok()?) || !path.is_file() {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let stat = file.metadata().ok()?;
+    if !stat.is_file() || stat.len() > LIMIT {
+        return None;
+    }
+    let mut raw = String::new();
+    file.take(LIMIT + 1).read_to_string(&mut raw).ok()?;
+    (raw.len() <= LIMIT as usize).then_some(raw)
+}
+
 fn build_import_resolver_context(index: &RepoIndex, root: &Path) -> ImportResolverContext {
     let indexed_paths = index
         .files
@@ -2389,10 +2351,8 @@ fn build_import_resolver_context(index: &RepoIndex, root: &Path) -> ImportResolv
 
     for file in &index.files {
         if file.path.ends_with("Cargo.toml") {
-            let manifest_path = root.join(&file.path);
-            let raw = match fs::read_to_string(&manifest_path) {
-                Ok(raw) => raw,
-                Err(_) => continue,
+            let Some(raw) = resolver_config(root, &file.path) else {
+                continue;
             };
             let manifest = match toml::from_str::<CargoManifestToml>(&raw) {
                 Ok(manifest) => manifest,
@@ -2474,7 +2434,7 @@ fn load_tsconfig_aliases(
     tsconfig_path: &str,
     indexed_paths: &BTreeSet<String>,
 ) -> Option<Vec<TsPathAlias>> {
-    let raw = fs::read_to_string(root.join(tsconfig_path)).ok()?;
+    let raw = resolver_config(root, tsconfig_path)?;
     let child = parse_jsonc(&raw).ok()?;
     let tsconfig_dir = normalize_repo_path(
         Path::new(tsconfig_path)
@@ -2486,7 +2446,7 @@ fn load_tsconfig_aliases(
         .get("extends")
         .and_then(|value| value.as_str())
         .and_then(|target| resolve_tsconfig_extends_target(&tsconfig_dir, target, indexed_paths))
-        .and_then(|resolved| fs::read_to_string(root.join(&resolved)).ok())
+        .and_then(|resolved| resolver_config(root, &resolved))
         .and_then(|raw| parse_jsonc(&raw).ok());
 
     let base_url = compiler_option_str(&child, "baseUrl").or_else(|| {
@@ -2987,14 +2947,32 @@ fn resolve_python_import_specifier(
     if specifier.is_empty() {
         return Vec::new();
     }
-    let base = if specifier.starts_with('.') {
-        resolve_python_relative_module(owner_path, specifier)
-    } else {
-        resolve_python_absolute_module(specifier)
-    };
-    base.into_iter()
-        .flat_map(|base| expand_python_candidate_paths(context, &base))
-        .collect()
+    if specifier.starts_with('.') {
+        return resolve_python_relative_module(owner_path, specifier)
+            .into_iter()
+            .flat_map(|base| expand_python_candidate_paths(context, &base))
+            .collect();
+    }
+    if !looks_like_python_module_spec(specifier) {
+        return Vec::new();
+    }
+    // Preserve explicit workspace layouts whenever their target is present.
+    if let Some(base) = resolve_python_absolute_module(specifier) {
+        let mapped = expand_python_candidate_paths(context, &base);
+        if !mapped.is_empty() {
+            return mapped;
+        }
+    }
+    // Resolve only indexed root/src modules. Retain ambiguous candidates
+    // instead of guessing sys.path or matching arbitrary path suffixes.
+    let base = specifier.replace('.', "/");
+    let mut paths = expand_python_candidate_paths(context, &base);
+    paths.extend(expand_python_candidate_paths(
+        context,
+        &format!("src/{base}"),
+    ));
+    paths.sort_unstable();
+    paths
 }
 
 fn resolve_python_relative_module(owner_path: &str, specifier: &str) -> Option<String> {
@@ -3319,123 +3297,6 @@ fn supports_code_graph(language: SourceLanguage) -> bool {
     )
 }
 
-fn ts_language(language: SourceLanguage) -> Option<Language> {
-    match language {
-        SourceLanguage::Rust => Some(tree_sitter_rust::LANGUAGE.into()),
-        SourceLanguage::Python => Some(tree_sitter_python::LANGUAGE.into()),
-        SourceLanguage::JavaScript => Some(tree_sitter_javascript::LANGUAGE.into()),
-        SourceLanguage::TypeScript => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
-        SourceLanguage::Tsx => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
-        SourceLanguage::CSharp => Some(tree_sitter_c_sharp::LANGUAGE.into()),
-        SourceLanguage::Razor => Some(tree_sitter_c_sharp::LANGUAGE.into()),
-        SourceLanguage::Go => Some(tree_sitter_go::LANGUAGE.into()),
-        SourceLanguage::C => Some(tree_sitter_c::LANGUAGE.into()),
-        SourceLanguage::Cpp => Some(tree_sitter_cpp::LANGUAGE.into()),
-        SourceLanguage::Bash => Some(tree_sitter_bash::LANGUAGE.into()),
-        SourceLanguage::Java => Some(tree_sitter_java::LANGUAGE.into()),
-        SourceLanguage::Html => Some(tree_sitter_html::LANGUAGE.into()),
-        SourceLanguage::Css => Some(tree_sitter_css::LANGUAGE.into()),
-        SourceLanguage::Swift => Some(tree_sitter_swift::LANGUAGE.into()),
-        SourceLanguage::Sounio => Some(tree_sitter_sounio::LANGUAGE.into()),
-        _ => None,
-    }
-}
-
-fn symbol_kind(language: SourceLanguage, node_kind: &str) -> Option<SymbolKind> {
-    match language {
-        SourceLanguage::Rust => match node_kind {
-            "function_item" => Some(SymbolKind::Function),
-            "struct_item" => Some(SymbolKind::Struct),
-            "enum_item" => Some(SymbolKind::Enum),
-            "trait_item" => Some(SymbolKind::Trait),
-            "mod_item" => Some(SymbolKind::Module),
-            "const_item" | "static_item" => Some(SymbolKind::Constant),
-            "type_item" => Some(SymbolKind::TypeAlias),
-            _ => None,
-        },
-        SourceLanguage::Python => match node_kind {
-            "function_definition" => Some(SymbolKind::Function),
-            "class_definition" => Some(SymbolKind::Class),
-            _ => None,
-        },
-        SourceLanguage::JavaScript | SourceLanguage::TypeScript | SourceLanguage::Tsx => {
-            match node_kind {
-                "function_declaration" => Some(SymbolKind::Function),
-                "class_declaration" => Some(SymbolKind::Class),
-                "method_definition" => Some(SymbolKind::Method),
-                "interface_declaration" => Some(SymbolKind::Interface),
-                "type_alias_declaration" => Some(SymbolKind::TypeAlias),
-                "enum_declaration" => Some(SymbolKind::Enum),
-                _ => None,
-            }
-        }
-        SourceLanguage::CSharp | SourceLanguage::Razor => match node_kind {
-            "method_declaration" | "constructor_declaration" | "local_function_statement" => {
-                Some(SymbolKind::Method)
-            }
-            "class_declaration" => Some(SymbolKind::Class),
-            "struct_declaration" => Some(SymbolKind::Struct),
-            "interface_declaration" => Some(SymbolKind::Interface),
-            "enum_declaration" => Some(SymbolKind::Enum),
-            "record_declaration" => Some(SymbolKind::Struct),
-            "delegate_declaration" => Some(SymbolKind::TypeAlias),
-            "property_declaration" | "event_declaration" => Some(SymbolKind::Property),
-            "namespace_declaration" => Some(SymbolKind::Module),
-            _ => None,
-        },
-        SourceLanguage::Go => match node_kind {
-            "function_declaration" => Some(SymbolKind::Function),
-            "method_declaration" => Some(SymbolKind::Method),
-            "type_declaration" | "type_spec" => Some(SymbolKind::TypeAlias),
-            _ => None,
-        },
-        SourceLanguage::C | SourceLanguage::Cpp => match node_kind {
-            "function_definition" => Some(SymbolKind::Function),
-            "preproc_def" => Some(SymbolKind::Constant),
-            "struct_specifier" => Some(SymbolKind::Struct),
-            "class_specifier" => Some(SymbolKind::Class),
-            "enum_specifier" => Some(SymbolKind::Enum),
-            "type_definition" => Some(SymbolKind::TypeAlias),
-            _ => None,
-        },
-        SourceLanguage::Bash => match node_kind {
-            "function_definition" => Some(SymbolKind::Function),
-            _ => None,
-        },
-        SourceLanguage::Java => match node_kind {
-            "method_declaration" | "constructor_declaration" => Some(SymbolKind::Method),
-            "class_declaration" => Some(SymbolKind::Class),
-            "interface_declaration" => Some(SymbolKind::Interface),
-            "enum_declaration" => Some(SymbolKind::Enum),
-            _ => None,
-        },
-        SourceLanguage::Kotlin => match node_kind {
-            "function_declaration" => Some(SymbolKind::Function),
-            "class_declaration" | "object_declaration" => Some(SymbolKind::Class),
-            "property_declaration" => Some(SymbolKind::Property),
-            _ => None,
-        },
-        SourceLanguage::Html => match node_kind {
-            "element" => Some(SymbolKind::Class),
-            _ => None,
-        },
-        SourceLanguage::Css => match node_kind {
-            "class_selector" | "id_selector" => Some(SymbolKind::Class),
-            "declaration" => Some(SymbolKind::Property),
-            _ => None,
-        },
-        SourceLanguage::Swift => match node_kind {
-            "function_declaration" => Some(SymbolKind::Function),
-            "class_declaration" => Some(SymbolKind::Class),
-            "struct_declaration" => Some(SymbolKind::Struct),
-            "enum_declaration" => Some(SymbolKind::Enum),
-            _ => None,
-        },
-        SourceLanguage::Sounio => crate::sounio::symbol_kind(node_kind),
-        _ => None,
-    }
-}
-
 fn is_callable_kind(kind: SymbolKind) -> bool {
     matches!(
         kind,
@@ -3636,6 +3497,37 @@ mod tests {
             path: "src/example.py".to_owned(),
             line: Some(1),
         }
+    }
+
+    #[test]
+    fn binding_initializers_retain_their_enclosing_call_owner() {
+        let source = "const first = outside();\nfunction owner() { const second = inside(); }";
+        let graph =
+            parse_file_graph("ui.js", SourceLanguage::JavaScript, source, "repo", "rev").unwrap();
+        let owner = graph
+            .definitions
+            .iter()
+            .find(|d| d.name == "owner")
+            .unwrap();
+        assert!(graph.definitions.iter().any(|d| d.qual_name == "first"));
+        assert!(
+            graph
+                .definitions
+                .iter()
+                .any(|d| d.qual_name == "owner::second")
+        );
+        assert!(
+            graph
+                .calls
+                .iter()
+                .any(|c| c.callee_name == "outside" && c.owner_iri == graph.file_iri)
+        );
+        assert!(
+            graph
+                .calls
+                .iter()
+                .any(|c| c.callee_name == "inside" && c.owner_iri == owner.occurrence_iri)
+        );
     }
 
     #[test]
@@ -4609,6 +4501,55 @@ fn run() {
 
         assert_eq!(absolute, vec!["example-api/example/auth/dependencies.py"]);
         assert_eq!(relative, vec!["cartridges/vigoros/router.py"]);
+    }
+
+    #[test]
+    fn python_resolution_respects_local_roots_and_package_depth() {
+        let ctx = ImportResolverContext {
+            indexed_paths: [
+                "cloud.py",
+                "src/cloud.py",
+                "src/package/__init__.py",
+                "src/package/cloud.py",
+                "src/package/nested/cloud.py",
+                "vendor/external.py",
+                "cartridges/example.py",
+                "src/cartridges/example.py",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            rust_crate_roots: BTreeMap::new(),
+            ts_alias_tables: BTreeMap::new(),
+        };
+        let resolve = |raw: &str| {
+            resolve_import_paths(
+                &ctx,
+                "src/package/nested/weather.py",
+                SourceLanguage::Python,
+                &python_import_module_specifiers(raw),
+            )
+            .candidate_paths
+        };
+        assert_eq!(resolve("import cloud"), ["cloud.py", "src/cloud.py"]);
+        assert_eq!(
+            resolve("from package import cloud"),
+            ["src/package/__init__.py", "src/package/cloud.py"]
+        );
+        assert_eq!(
+            resolve("from . import cloud as clouds"),
+            ["src/package/nested/cloud.py"]
+        );
+        assert_eq!(
+            resolve("from .. import cloud"),
+            ["src/package/__init__.py", "src/package/cloud.py"]
+        );
+        assert_eq!(
+            resolve("import cartridges.example"),
+            ["cartridges/example.py"]
+        );
+        assert!(resolve("import external").is_empty());
+        assert!(resolve("import package/cloud").is_empty());
     }
 
     #[test]

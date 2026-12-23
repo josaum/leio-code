@@ -504,7 +504,7 @@ fn worktree_node(checkout: &crate::checkout::Checkout) -> Value {
     })
 }
 
-fn file_iri(full_path: &str) -> String {
+pub(crate) fn file_iri(full_path: &str) -> String {
     // Encode bytes, including fragment/query delimiters and literal percent.
     // Do not reinterpret a Unix filename's backslash as a path separator.
     let normalized = if cfg!(windows) {
