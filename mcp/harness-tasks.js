@@ -148,7 +148,7 @@ async function prepareWorktree(input,runProcess) {
   const destination=path.resolve(input.worktree_path);
   if (fs.existsSync(destination)) throw new Error('worktree_path already exists; choose a new explicit destination');
   const git=async (args,cwd=input.repo_root)=>{
-    const result=await runProcess('git',args,cwd,15000);
+    const result=await runProcess('git',args,cwd,15000,{LC_ALL:'C'});
     if (result.code !== 0) throw new Error(result.stderr.trim() || 'Git worktree preparation failed');
     return result.stdout.trim();
   };
@@ -157,7 +157,15 @@ async function prepareWorktree(input,runProcess) {
   const dirty=Boolean(await git(['status','--porcelain','--untracked-files=normal']));
   if (dirty && !input.allow_dirty_source) throw new Error('Source checkout has local edits. prepare uses a committed base only; set allow_dirty_source=true to explicitly exclude those edits.');
   const revision=await git(['rev-parse','--verify','--end-of-options',`${input.base_ref ?? 'HEAD'}^{commit}`]);
-  await git(['worktree','add','--detach',destination,revision]);
+  // Git deletes .git/worktrees with the last worktree. An add running while a
+  // harness lane retires that one fails before it creates anything; run it again.
+  for (let attempt=1;;attempt++) {
+    try { await git(['worktree','add','--detach',destination,revision]); break; }
+    catch (error) {
+      if (attempt === 5 || fs.existsSync(destination) || !/[\\/]worktrees[\\/].*No such file or directory/.test(error.message)) throw error;
+      await new Promise(resolve=>setTimeout(resolve,50));
+    }
+  }
   const prepared={source_repo:fs.realpathSync(root),repo_root:fs.realpathSync(destination),baseline_revision:revision,source_edits_excluded:dirty,detached:true,clean:false};
   prepared.clean=!Boolean(await git(['status','--porcelain','--untracked-files=normal'],prepared.repo_root));
   if(!prepared.clean) {

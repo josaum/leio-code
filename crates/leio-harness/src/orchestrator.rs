@@ -309,7 +309,17 @@ async fn run_lane(
                 .await
                 .context("publish lane intent before execution")?;
         }
-        worktree::create(repo, worktree_root, &worktree_path, &branch, None)?;
+        // Both worktree steps can wait for other lanes' Git operations; keep
+        // that off the async workers, which also drive the bus.
+        {
+            let (repo, root) = (repo.to_path_buf(), worktree_root.to_path_buf());
+            let (path, branch) = (worktree_path.clone(), branch.clone());
+            tokio::task::spawn_blocking(move || {
+                worktree::create(&repo, &root, &path, &branch, None)
+            })
+            .await
+            .context("worktree creation panicked")??;
+        }
         let model = resolve_model(
             lane.model.as_deref(),
             lane.work_shape.as_deref(),
@@ -364,8 +374,16 @@ async fn run_lane(
             lane.agent_id,
             lane.task.lines().next().unwrap_or("lane changes")
         );
-        worktree::commit_lane(&worktree_path, &commit_msg)?;
-        worktree::retire(repo, worktree_root, &worktree_path)?;
+        {
+            let (repo, root) = (repo.to_path_buf(), worktree_root.to_path_buf());
+            let path = worktree_path.clone();
+            tokio::task::spawn_blocking(move || {
+                worktree::commit_lane(&path, &commit_msg)?;
+                worktree::retire(&repo, &root, &path)
+            })
+            .await
+            .context("worktree retirement panicked")??;
+        }
         Ok::<_, anyhow::Error>(CheckedRun { run, receipts })
     }
     .await;

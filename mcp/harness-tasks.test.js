@@ -103,3 +103,32 @@ test('Prepare reports a dirty checkout-hook postcondition and preserves the dest
   assert.match(fs.readFileSync(path.join(worktree,'code.txt'),'utf8'),/hook change/);
   assert.equal(fs.readFileSync(path.join(repo,'code.txt'),'utf8'),'source\n');
 });
+
+test('prepare repeats a worktree add that lost the race with a retiring lane, and only that',async()=>{
+  const {mkdtempSync,realpathSync,existsSync,rmSync}=await import('node:fs');
+  const {execFileSync}=await import('node:child_process');
+  const {runProcess}=await import('./cli-process.js');
+  const os=await import('node:os'),path=await import('node:path');
+  const parent=realpathSync(mkdtempSync(path.join(os.tmpdir(),'leio-prepare-race-')));
+  try {
+    const repo=path.join(parent,'repo'),git=(...args)=>execFileSync('git',args,{cwd:parent});
+    git('init','-q',repo);
+    git('-C',repo,'-c','user.name=t','-c','user.email=t@example.invalid','commit','-q','--allow-empty','-m','base');
+    const attempt=async(destination,stderr,failures)=>{
+      let adds=0;
+      const handler=createTaskHandler({runProcess:async(command,args,...rest)=>{
+        if(args[0]==='worktree'&&adds++<failures)return {code:128,stdout:'',stderr};
+        return runProcess(command,args,...rest);
+      }});
+      let result,error;
+      try {result=await handler({action:'prepare',repo_root:repo,worktree_path:destination});} catch(e) {error=e;}
+      return {adds,failed:Boolean(error||result.isError)};
+    };
+    const raced="fatal: could not create directory of '.git/worktrees/x': No such file or directory";
+    const first=path.join(parent,'first'),second=path.join(parent,'second');
+    assert.deepEqual(await attempt(first,raced,2),{adds:3,failed:false});
+    assert.ok(existsSync(path.join(first,'.git')));
+    assert.deepEqual(await attempt(second,raced,Infinity),{adds:5,failed:true});
+    assert.deepEqual(await attempt(second,'fatal: some other failure',Infinity),{adds:1,failed:true});
+  } finally {rmSync(parent,{recursive:true,force:true});}
+});

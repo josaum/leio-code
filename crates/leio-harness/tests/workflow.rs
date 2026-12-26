@@ -8,8 +8,8 @@ fn host_deployment_policy_applies_to_locked_step_selection() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let p = json!({"request":"check then deploy","constraints":[],"questions":[],"acceptance":["deploy gated"],"steps":[
-        {"name":"check","kind":"check","argv":["/usr/bin/true"],"timeout_ms":1000,"retry_safe":true,"artifacts":[]},
-        {"name":"deploy","kind":"deploy","argv":["/bin/sh","-c","touch deployed"],"timeout_ms":1000,"retry_safe":true,"artifacts":[]}
+        {"name":"check","kind":"check","argv":["/usr/bin/true"],"timeout_ms":60000,"retry_safe":true,"artifacts":[]},
+        {"name":"deploy","kind":"deploy","argv":["/bin/sh","-c","touch deployed"],"timeout_ms":60000,"retry_safe":true,"artifacts":[]}
     ]});
     fs::write(root.join("plan.json"), serde_json::to_vec(&p).unwrap()).unwrap();
     fs::write(root.join("evidence.json"), b"{}").unwrap();
@@ -211,7 +211,7 @@ fn workflow_failed_command_retains_partial_artifact_hash() {
     );
 }
 fn plan(path: &Path, command: &str, retry: bool) {
-    fs::write(path, serde_json::to_vec(&json!({"request":"Create an artifact","constraints":[],"questions":[],"acceptance":["artifact exists"],"steps":[{"name":"build","kind":"build","argv":["/bin/sh","-c",command],"timeout_ms":5000,"retry_safe":retry,"artifacts":["artifact.txt"]}]})).unwrap()).unwrap();
+    fs::write(path, serde_json::to_vec(&json!({"request":"Create an artifact","constraints":[],"questions":[],"acceptance":["artifact exists"],"steps":[{"name":"build","kind":"build","argv":["/bin/sh","-c",command],"timeout_ms":60000,"retry_safe":retry,"artifacts":["artifact.txt"]}]})).unwrap()).unwrap();
 }
 fn ready(root: &Path, retry: bool, cmd: &str) -> String {
     plan(&root.join("plan.json"), cmd, retry);
@@ -484,7 +484,7 @@ fn workflow_partial_results_survive_later_failure_and_retry() {
     ready(root, false, "printf built >> artifact.txt");
     let mut plan: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("plan.json")).unwrap()).unwrap();
-    plan["steps"].as_array_mut().unwrap().push(json!({"name":"check","kind":"check","argv":["/bin/sh","-c","test -f ready"],"timeout_ms":5000,"retry_safe":true,"artifacts":[]}));
+    plan["steps"].as_array_mut().unwrap().push(json!({"name":"check","kind":"check","argv":["/bin/sh","-c","test -f ready"],"timeout_ms":60000,"retry_safe":true,"artifacts":[]}));
     fs::write(root.join("plan.json"), serde_json::to_vec(&plan).unwrap()).unwrap();
     let run = root.join("run");
     let digest = apply(

@@ -44,7 +44,8 @@ pub struct IntegrationReport {
     pub files_changed: Vec<String>,
     pub objective: Option<ObjectiveOutcome>,
     /// `kept` on success (coordinator promotes or discards); `retired` on
-    /// conflict (cleanup already happened).
+    /// conflict (cleanup already happened), `failed` if the conflicted worktree
+    /// could not be removed and is still at `integration_worktree`.
     pub cleanup: String,
 }
 
@@ -110,7 +111,7 @@ pub fn integrate_lanes(spec: &IntegrateSpec) -> Result<IntegrationReport> {
     }
 
     if let Some(conflicted_branch) = &conflict {
-        discard_worktree(repo, &integrate_path, &branch);
+        let discarded = discard_worktree(repo, &integrate_path, &branch);
         return Ok(IntegrationReport {
             integration_branch: branch,
             integration_worktree: integrate_path.display().to_string(),
@@ -120,7 +121,7 @@ pub fn integrate_lanes(spec: &IntegrateSpec) -> Result<IntegrationReport> {
             merges,
             files_changed,
             objective: None,
-            cleanup: "retired".to_owned(),
+            cleanup: if discarded { "retired" } else { "failed" }.to_owned(),
         });
     }
 
@@ -187,18 +188,34 @@ fn status_name(status: &RunStatus) -> &'static str {
 /// may have dirtied the worktree, so `--force` is intentional here and never
 /// touches user work. `git worktree remove` itself validates the path is a
 /// registered worktree, so a stray path is a harmless no-op.
-pub fn discard_worktree(repo_root: &Path, worktree_path: &Path, branch: &str) {
-    let _ = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args([
-            "worktree",
-            "remove",
-            "--force",
-            worktree_path.to_str().unwrap_or_default(),
-        ])
-        .status();
+/// Returns whether the worktree is gone.
+pub fn discard_worktree(repo_root: &Path, worktree_path: &Path, branch: &str) -> bool {
+    {
+        // Unsynchronized, this could break another lane's `worktree add`.
+        // Leave the throwaway worktree behind instead.
+        let _registry = match worktree::RegistryLock::acquire(repo_root) {
+            Ok(lock) => lock,
+            Err(error) => {
+                eprintln!(
+                    "warning: worktree {} not removed: {error:#}",
+                    worktree_path.display()
+                );
+                return false;
+            }
+        };
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args([
+                "worktree",
+                "remove",
+                "--force",
+                worktree_path.to_str().unwrap_or_default(),
+            ])
+            .status();
+    }
     let _ = git(repo_root, &["branch", "-D", branch]);
+    !worktree_path.exists()
 }
 
 /// Run the objective in a throwaway worktree checked out from `ref_name`, and
@@ -417,5 +434,22 @@ mod tests {
             std::fs::read_to_string(repo.join("README")).unwrap(),
             "base\n"
         );
+    }
+
+    #[test]
+    fn worktree_is_kept_and_reported_when_the_registry_cannot_be_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo_fixture(dir.path());
+        let wt_root = dir.path().join("wt");
+        std::fs::create_dir_all(&wt_root).unwrap();
+        let path = wt_root.join("throwaway");
+        worktree::create(&repo, &wt_root, &path, "integration/x", None).unwrap();
+        let lock = repo.join(".git/leio-harness-worktrees.lock");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        assert!(!discard_worktree(&repo, &path, "integration/x"));
+        assert!(path.exists());
+        std::fs::remove_dir(&lock).unwrap();
+        assert!(discard_worktree(&repo, &path, "integration/x"));
     }
 }

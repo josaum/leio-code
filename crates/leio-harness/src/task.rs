@@ -22,7 +22,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -121,10 +121,17 @@ fn lock(path: &Path) -> Result<File> {
     }
     Ok(options.open(path)?)
 }
+/// Whether a supervisor holds the lock. The probe is a shared lock, so two
+/// concurrent inspections never mistake each other for a live supervisor.
 fn locked(path: &Path) -> Result<bool> {
     let file = lock(path)?;
-    match file.try_lock_exclusive() {
-        Ok(()) => Ok(false),
+    match FileExt::try_lock_shared(&file) {
+        Ok(()) => {
+            // Explicit: a child forked at this moment shares the descriptor and
+            // would keep the lock past our close, until it execs.
+            FileExt::unlock(&file)?;
+            Ok(false)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(true),
         Err(e) => Err(e.into()),
     }
@@ -145,6 +152,49 @@ fn read_snapshot(dir: &Path) -> Result<TaskSnapshot> {
     Ok(serde_json::from_slice(&std::fs::read(
         dir.join("status.json"),
     )?)?)
+}
+
+/// Read the snapshot together with whether its supervisor is alive.
+///
+/// A supervisor can record its final state and exit between the two reads. An
+/// unfinished snapshot therefore counts as abandoned only if it is still the
+/// current one after the lock was seen free.
+fn observe(
+    dir: &Path,
+    mut supervised: impl FnMut() -> Result<bool>,
+) -> Result<(TaskSnapshot, bool)> {
+    let mut snapshot = read_snapshot(dir)?;
+    loop {
+        let alive = supervised()?;
+        if alive || terminal(&snapshot.state) {
+            return Ok((snapshot, alive));
+        }
+        let current = read_snapshot(dir)?;
+        if current.sequence == snapshot.sequence {
+            return Ok((snapshot, false));
+        }
+        snapshot = current;
+    }
+}
+
+/// Take supervision of a queued task. An inspection probing the lock at the
+/// same moment holds it briefly; that must not abort the dispatch.
+fn claim(dir: &Path) -> Result<File> {
+    let owner = lock(&dir.join("owner.lock"))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match FileExt::try_lock_exclusive(&owner) {
+            Ok(()) => return Ok(owner),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    && Instant::now() < deadline
+                    && read_snapshot(dir)?.state == "queued" =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e).context("task already supervised"),
+        }
+    }
 }
 
 struct Tracker {
@@ -208,6 +258,14 @@ impl RunObserver for Tracker {
     }
 }
 
+/// Record a task, start its detached supervisor and return a status snapshot.
+///
+/// The submission is durable on return, but dispatch is asynchronous: this
+/// waits about one second for the worker to start or the task to finish, then
+/// returns the current state whatever it is. On a busy machine that can be
+/// `queued` with no `supervisorPid`, or `running` with no `workerPid` yet.
+/// That is not an error. Callers that need those fields must poll [`inspect`]
+/// (`task status`) with the returned `runId`.
 pub fn submit(
     repo: &Path,
     task: String,
@@ -372,7 +430,8 @@ pub fn submit(
             tracker.finish("failed", Some(format!("supervisor spawn failed: {e}")))?;
         }
     }
-    // Small startup grace gives callers ownership or a persisted startup error.
+    // Small startup grace usually gives callers ownership or a persisted startup
+    // error. It is a convenience, not a guarantee; see the doc comment.
     for _ in 0..40 {
         let s = read_snapshot(&dir)?;
         if terminal(&s.state) || (s.state == "running" && s.worker_pid.is_some()) {
@@ -438,10 +497,7 @@ fn outcome(result: &RunResult) -> (&'static str, Option<String>) {
 pub fn execute(repo: &Path, id: &str) -> Result<()> {
     let repo = root(repo)?;
     let dir = directory(&repo, id)?;
-    let owner = lock(&dir.join("owner.lock"))?;
-    owner
-        .try_lock_exclusive()
-        .context("task already supervised")?;
+    let _owner = claim(&dir)?;
     let s = read_snapshot(&dir)?;
     ensure!(s.state == "queued", "task may only execute once");
     let spec: TaskSpec = serde_json::from_slice(&std::fs::read(dir.join("spec.json"))?)?;
@@ -706,8 +762,7 @@ fn for_record<'a>(
 pub fn inspect(repo: &Path, id: &str) -> Result<Value> {
     let repo = root(repo)?;
     let dir = directory(&repo, id)?;
-    let mut s = read_snapshot(&dir)?;
-    let alive = locked(&dir.join("owner.lock"))?;
+    let (mut s, alive) = observe(&dir, || locked(&dir.join("owner.lock")))?;
     if !terminal(&s.state)
         && !alive
         && (s.state != "queued" || now().saturating_sub(s.submitted_at_ms) > 10_000)
@@ -800,4 +855,64 @@ pub fn cancel(repo: &Path, id: &str) -> Result<Value> {
     let mut v = inspect(&repo, id)?;
     v["cancellationRequested"] = json!(dir.join("cancel.request").exists());
     Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_state(dir: &Path, state: &str, sequence: u64) {
+        let snapshot = json!({
+            "version": 1, "runId": "r", "repoRoot": "/", "task": "t", "worker": "w",
+            "state": state, "phase": state, "submittedAtMs": 0, "lastActivityAtMs": 0,
+            "lastActivity": state, "sequence": sequence, "runDir": "/",
+            "changedPaths": [], "diffTruncated": false,
+            "untrackedArtifacts": [], "untrackedTruncated": false,
+        });
+        process::write_json_atomic(&dir.join("status.json"), &snapshot).unwrap();
+    }
+
+    #[test]
+    fn supervisor_finishing_during_inspection_is_not_reported_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        write_state(dir.path(), "running", 3);
+        // The supervisor records success and exits after the first read.
+        let (snapshot, alive) = observe(dir.path(), || {
+            write_state(dir.path(), "succeeded", 4);
+            Ok(false)
+        })
+        .unwrap();
+        assert_eq!(snapshot.state, "succeeded");
+        assert!(!alive);
+    }
+
+    #[test]
+    fn abandoned_snapshot_is_still_seen_as_unsupervised() {
+        let dir = tempfile::tempdir().unwrap();
+        write_state(dir.path(), "running", 3);
+        let (snapshot, alive) = observe(dir.path(), || Ok(false)).unwrap();
+        assert_eq!(snapshot.state, "running");
+        assert!(!alive);
+    }
+
+    #[test]
+    fn inspection_probe_neither_blocks_dispatch_nor_looks_like_a_supervisor() {
+        let dir = tempfile::tempdir().unwrap();
+        write_state(dir.path(), "queued", 1);
+        let path = dir.path().join("owner.lock");
+        let probe = lock(&path).unwrap();
+        FileExt::try_lock_shared(&probe).unwrap();
+        assert!(!locked(&path).unwrap());
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(probe);
+        });
+        let owner = claim(dir.path()).unwrap();
+        release.join().unwrap();
+        assert!(locked(&path).unwrap());
+        // A task that already has a supervisor is refused.
+        write_state(dir.path(), "running", 2);
+        assert!(claim(dir.path()).is_err());
+        drop(owner);
+    }
 }

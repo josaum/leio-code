@@ -1,7 +1,11 @@
 use anyhow::{Context, Result, bail};
+use fs2::FileExt;
 use serde::Serialize;
+use std::fs::{File, OpenOptions};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Serialize)]
 pub struct WorktreeResult {
@@ -9,6 +13,87 @@ pub struct WorktreeResult {
     pub repo_root: String,
     pub worktree_path: String,
     pub branch: Option<String>,
+}
+
+/// Exclusive use of a repository's worktree registry (`.git/worktrees`).
+///
+/// Git does not serialize `worktree add` against `worktree remove`: removing the
+/// last worktree deletes the registry directory, and an `add` running at that
+/// moment fails with "could not create directory". Parallel lanes, in this or
+/// another harness process, do exactly that.
+pub(crate) struct RegistryLock(File);
+
+impl RegistryLock {
+    pub(crate) fn acquire(repo_root: &Path) -> Result<Self> {
+        let common = git(repo_root, &["rev-parse", "--git-common-dir"])?;
+        // Relative to `repo_root` unless Git printed an absolute path.
+        let common = repo_root.join(common.trim_end_matches(['\r', '\n']));
+        let file = open_lock(&common)?;
+        FileExt::lock_exclusive(&file).context("lock worktree registry")?;
+        Ok(Self(file))
+    }
+}
+
+/// Open the lock file, creating it if needed.
+///
+/// Exactly those who may write the Git directory can open it, whatever the umask
+/// of the user who created it. Read access alone would let someone who cannot
+/// change the repository hold the lock and block everyone who can. In a group-writable directory the name can
+/// also be planted as a symlink, so it is never followed, and permissions are
+/// set only on a file this call has just created.
+fn open_lock(common: &Path) -> Result<File> {
+    let path = common.join("leio-harness-worktrees.lock");
+    let mut existing = OpenOptions::new();
+    existing.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        existing.custom_flags(nix::libc::O_NOFOLLOW);
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match existing.open(&path) {
+            Ok(file) => return Ok(file),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            // Another user may have created it an instant ago and not have
+            // widened its permissions yet.
+            Err(e) if e.kind() == ErrorKind::PermissionDenied && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
+        }
+        // `create_new` never opens or follows anything that already exists.
+        let mut new = OpenOptions::new();
+        new.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            new.mode(0o600);
+        }
+        match new.open(&path) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let writers = std::fs::metadata(common)?.permissions().mode() & 0o222;
+                    let mode = writers | (writers << 1);
+                    file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+                }
+                return Ok(file);
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("create {}", path.display())),
+        }
+    }
+}
+
+impl Drop for RegistryLock {
+    fn drop(&mut self) {
+        // Explicit: a child being spawned on another thread may briefly share
+        // the descriptor, and closing ours alone would not release the lock.
+        let _ = FileExt::unlock(&self.0);
+    }
 }
 
 pub fn create(
@@ -26,6 +111,8 @@ pub fn create(
         bail!("worktree path already exists: {}", worktree_path.display());
     }
     validate_branch(branch)?;
+    // Before the source check, so that it still holds when the lock is ours.
+    let _registry = RegistryLock::acquire(&repo_root)?;
     let source_status = git(
         &repo_root,
         &["status", "--porcelain=v1", "--untracked-files=all"],
@@ -109,6 +196,9 @@ pub fn retire(
     let worktree_root = normalize_absolute(worktree_root)?;
     let worktree_path = normalize_absolute(worktree_path)?;
     assert_within(&worktree_path, &worktree_root)?;
+    // Before the dirty check: an edit made while waiting for the lock must
+    // still stop the forced removal below.
+    let _registry = RegistryLock::acquire(&repo_root)?;
     let status = git(
         &worktree_path,
         &["status", "--porcelain=v1", "--untracked-files=all"],
@@ -242,6 +332,88 @@ mod tests {
         assert!(!is_tool_cache_entry("?? .claude/"));
         assert!(!is_tool_cache_entry("?? .claude/settings.json"));
         assert!(!is_tool_cache_entry("?? .claude-worktrees/"));
+    }
+
+    fn committed_repo(root: &Path) -> PathBuf {
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-qb", "main"]).unwrap();
+        git(&repo, &["config", "user.email", "t@t"]).unwrap();
+        git(&repo, &["config", "user.name", "t"]).unwrap();
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]).unwrap();
+        repo
+    }
+
+    #[test]
+    fn edit_made_while_waiting_for_the_registry_stops_retirement() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = committed_repo(root.path());
+        let worktrees = root.path().join("worktrees");
+        std::fs::create_dir(&worktrees).unwrap();
+        let lane = worktrees.join("lane");
+        create(&repo, &worktrees, &lane, "agents/lane", None).unwrap();
+        let held = RegistryLock::acquire(&repo).unwrap();
+        let retiring = {
+            let (repo, worktrees, lane) = (repo.clone(), worktrees.clone(), lane.clone());
+            std::thread::spawn(move || retire(&repo, &worktrees, &lane))
+        };
+        std::thread::sleep(Duration::from_millis(500));
+        std::fs::write(lane.join("late.txt"), "work").unwrap();
+        drop(held);
+        assert!(retiring.join().unwrap().is_err());
+        assert!(lane.join("late.txt").exists());
+    }
+
+    #[test]
+    fn source_edit_made_while_waiting_for_the_registry_stops_creation() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = committed_repo(root.path());
+        let worktrees = root.path().join("worktrees");
+        std::fs::create_dir(&worktrees).unwrap();
+        let lane = worktrees.join("lane");
+        let held = RegistryLock::acquire(&repo).unwrap();
+        let creating = {
+            let (repo, lane) = (repo.clone(), lane.clone());
+            std::thread::spawn(move || create(&repo, &worktrees, &lane, "agents/lane", None))
+        };
+        std::thread::sleep(Duration::from_millis(500));
+        std::fs::write(repo.join("late.txt"), "work").unwrap();
+        drop(held);
+        assert!(creating.join().unwrap().is_err());
+        assert!(!lane.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registry_lock_never_follows_a_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let repo = committed_repo(root.path());
+        let private = root.path().join("private");
+        std::fs::write(&private, "secret").unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let lock = repo.join(".git/leio-harness-worktrees.lock");
+        std::os::unix::fs::symlink(&private, &lock).unwrap();
+        assert!(RegistryLock::acquire(&repo).is_err());
+        let mode = std::fs::metadata(&private).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registry_lock_opens_only_for_writers_of_the_git_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let repo = committed_repo(root.path());
+        let common = repo.join(".git");
+        let path = common.join("leio-harness-worktrees.lock");
+        for (directory, expected) in [(0o755, 0o600), (0o775, 0o660), (0o770, 0o660)] {
+            std::fs::set_permissions(&common, std::fs::Permissions::from_mode(directory)).unwrap();
+            drop(RegistryLock::acquire(&repo).unwrap());
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, expected, "directory mode {directory:o}");
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 
     #[test]
